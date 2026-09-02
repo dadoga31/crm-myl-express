@@ -61,12 +61,22 @@ function staggerRows(tbodyOrSelector, delayMs = 25) {
         ? document.querySelector(tbodyOrSelector)
         : tbodyOrSelector;
     if (!tbody) return;
-    [...tbody.querySelectorAll('tr')].forEach((row, i) => {
-        row.classList.remove('row-in');
-        row.style.animationDelay = '';
-        // Force reflow then add class
-        requestAnimationFrame(() => {
-            row.style.animationDelay = `${i * delayMs}ms`;
+    const rows = [...tbody.querySelectorAll('tr')];
+    if (!rows.length) return;
+    // RENDIMIENTO: UN solo requestAnimationFrame para TODAS las filas.
+    // Antes habia uno POR FILA: con 430 clientes eran 430 entregas del MutationObserver
+    // de Tailwind, y cada entrega re-escanea el DOM entero -> coste O(n^2) (~3 s medidos).
+    // Agrupando, el observer se entrega 2 veces en vez de 430.
+    requestAnimationFrame(() => {
+        for (const row of rows) {
+            row.classList.remove('row-in');
+            row.style.animationDelay = '';
+        }
+        void tbody.offsetWidth; // un unico reflow para reiniciar la animacion
+        rows.forEach((row, i) => {
+            // Tope del escalonado: sin el, con 430 filas la ultima quedaba INVISIBLE
+            // 429 x 20 ms = 8,6 s, porque .row-in usa fill-mode "both" (opacity 0 durante el retardo).
+            row.style.animationDelay = `${Math.min(i, 25) * delayMs}ms`;
             row.classList.add('row-in');
         });
     });
@@ -403,15 +413,16 @@ async function procesarLogin() {
 
             errorEl.classList.add('hidden');
             document.getElementById('auth-overlay').style.opacity = '0';
-            setTimeout(() => {
-                document.getElementById('auth-overlay').classList.add('hidden');
-                aplicarRestriccionesRol();
-                inicializarApp();
-                // Si el servidor indica que debe cambiar contraseña, redirigir a perfil
-                if (prfMustChange) {
-                    setTimeout(() => navigate('perfil'), 300);
-                }
-            }, 500);
+            // RENDIMIENTO: se elimino un setTimeout de 500 ms que no esperaba a nada
+            // (el overlay no tiene transicion de opacity). Todo va EN LINEA a proposito,
+            // para no abrir una carrera con el interceptor de 401 que reabre el login.
+            document.getElementById('auth-overlay').classList.add('hidden');
+            aplicarRestriccionesRol();
+            inicializarApp();
+            // Si el servidor indica que debe cambiar contraseña, redirigir a perfil
+            if (prfMustChange) {
+                setTimeout(() => navigate('perfil'), 300);
+            }
         } else {
             errorEl.innerText = data.error || 'Credenciales incorrectas';
             errorEl.classList.remove('hidden');
