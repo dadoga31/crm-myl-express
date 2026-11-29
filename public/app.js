@@ -321,7 +321,12 @@ window.fetch = async function(url, config = {}) {
 let clientes = [];
 let facturas = [];
 let presupuestos = [];
+// true solo cuando la lista de presupuestos se ha cargado del servidor al menos una vez.
+// Sin esto, tras recargar la página se podía guardar una lista vacía (+ el nuevo)
+// y el servidor la aceptaba, borrando todos los presupuestos existentes.
+let presupuestosCargados = false;
 let clienteActualIndex = null;
+let clienteActualId = null; // id estable del cliente abierto en la ficha (el índice puede cambiar al sincronizar)
 let usuarioActualRol = localStorage.getItem('auth_rol') || null;
 let usuarioActualUsername = localStorage.getItem('auth_username') || null;
 let usuarioActualFoto = localStorage.getItem('auth_foto') || null;
@@ -557,21 +562,28 @@ if (socket) {
     });
 }
 
+// Devuelve true si se recargaron los datos; false si falló (y entonces NO toca lo que hay en memoria)
 async function sincronizarEnSegundoPlano() {
     try {
         const response = await fetch('/api/datos');
+        if (!response.ok) {
+            // 401 u otro error: no vaciar clientes/facturas en memoria con la respuesta de error
+            console.warn('[Sync] No se pudieron recargar los datos:', response.status);
+            return false;
+        }
         const data = await response.json();
         clientes = data.clientes || [];
         facturas = data.facturas || [];
         migrarFechasAISO(facturas); // Migrar fechas antiguas d/m/aaaa → ISO
         datosVersion = data.version ?? datosVersion; // Mantener la versión sincronizada
+        datosYaCargados = true;
 
         actualizarTablas();
         actualizarDashboard();
-        
+
         const nextIdEl = document.getElementById('next-invoice-id');
         if (nextIdEl && facturaEnEdicionIndex === null) {
-            nextIdEl.innerText = `INV-${String(facturas.length + 1).padStart(3, '0')}`;
+            nextIdEl.innerText = numeroFactura(siguienteIdFactura());
         }
         
         const viFac = document.getElementById('view-facturas');
@@ -586,13 +598,15 @@ async function sincronizarEnSegundoPlano() {
         });
 
         const viCli = document.getElementById('view-ficha-cliente');
-        if (viCli && viCli.classList.contains('active') && clienteActualIndex !== null) {
+        if (viCli && viCli.classList.contains('active') && clienteActualId) {
             // Actualizamos silenciosamente los datos de cliente si está en pantalla
-            if (clientes[clienteActualIndex]) verCliente(clienteActualIndex);
+            const idx = clientes.findIndex(c => c.id === clienteActualId);
+            if (idx !== -1) verCliente(idx);
         }
-        
+        return true;
     } catch (e) {
         console.error("Error en sincronización silenciosa:", e);
+        return false;
     }
 }
 
@@ -601,61 +615,144 @@ let datosYaCargados = false;
 // Versión de los datos cargados (control de concurrencia: evita pisar cambios de otro usuario)
 let datosVersion = null;
 
-// Función central para guardar en el disco duro
-window.guardarGlobal = guardarDatosEnDisco;
-async function guardarDatosEnDisco() {
-    // Protección crítica #1: nunca enviar datos sin sesión activa.
-    if (!authToken) {
-        console.warn('[Seguridad] Intento de guardar sin sesión activa. Operación cancelada.');
-        return;
-    }
-    // Protección crítica #2: nunca enviar datos si aún no se han cargado del servidor.
-    // Si los datos no están cargados, los arrays locales están vacíos y enviarlos
-    // sobreescribiría y borraría todos los datos del servidor.
-    if (!datosYaCargados) {
-        console.warn('[Seguridad] Intento de guardar antes de cargar datos del servidor. Operación cancelada.');
-        return;
-    }
+// ─── NUMERACIÓN Y CLIENTES ────────────────────────────────────────────────────
+// Siguiente número de factura: el mayor existente + 1 (no la cantidad de facturas)
+function siguienteIdFactura() {
+    return facturas.reduce((max, f) => Math.max(max, Number(f.id) || 0), 0) + 1;
+}
+function numeroFactura(id) {
+    return `INV-${String(id).padStart(3, '0')}`;
+}
+// Id estable de cliente. crypto.randomUUID no existe por http en red local, así que
+// se usa getRandomValues (sí disponible) para generar 16 caracteres hex.
+function generarIdCliente() {
+    const bytes = new Uint8Array(8);
+    crypto.getRandomValues(bytes);
+    return 'cli-' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+window.generarIdCliente = generarIdCliente;
+// Logística lee siempre la lista de clientes viva (antes se quedaba con una copia vieja tras sincronizar)
+Object.defineProperty(window, 'appClientes', {
+    configurable: true,
+    get: () => clientes,
+    set: () => { /* compatibilidad: la lista real siempre es `clientes` */ }
+});
+
+// ─── GUARDADO DE CLIENTES Y FACTURAS ──────────────────────────────────────────
+// Envía clientes+facturas al servidor. Devuelve { ok, conflicto, error }.
+async function enviarDatosAlServidor() {
+    let response;
     try {
-        const response = await fetch('/api/datos', {
+        response = await fetch('/api/datos', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ clientes, facturas, baseVersion: datosVersion })
         });
-        if (response.status === 409) {
-            // Conflicto de concurrencia: otro usuario guardó antes. Recargamos y avisamos.
-            const errData = await response.json().catch(() => ({}));
-            if (errData.conflicto) {
-                await sincronizarEnSegundoPlano();
-                Swal.fire({
-                    icon: 'warning',
-                    title: 'Datos actualizados por otro usuario',
-                    text: errData.error || 'Se recargaron los datos más recientes. Revisa y vuelve a guardar tus cambios.',
-                    confirmButtonColor: '#7c3ae3'
-                });
-            } else {
-                console.warn('[Disco] Operación rechazada por el servidor:', errData.error || '');
-            }
-            return;
+    } catch (e) {
+        return { ok: false, error: 'No se pudo conectar con el servidor. Comprueba la red e inténtalo de nuevo.' };
+    }
+    const data = await response.json().catch(() => ({}));
+    if (response.ok) {
+        if (data.version) datosVersion = data.version;
+        // El servidor devuelve las facturas ya selladas y los clientes con su id
+        if (Array.isArray(data.facturas)) facturas = data.facturas;
+        if (Array.isArray(data.clientes)) clientes = data.clientes;
+        return { ok: true };
+    }
+    if (response.status === 401) {
+        return { ok: false, error: 'La sesión ha caducado. Vuelve a iniciar sesión y repite la operación.' };
+    }
+    if (response.status === 409 && data.conflicto) {
+        return { ok: false, conflicto: true, error: data.error };
+    }
+    return { ok: false, error: data.error || `El servidor rechazó el guardado (error ${response.status}).` };
+}
+
+// Aplica un cambio sobre clientes/facturas en memoria y lo guarda en el servidor.
+//  · `aplicarCambio` modifica los arrays y puede devolver un valor (p. ej. la factura creada).
+//    Si lanza un Error, se cancela todo y su mensaje se devuelve como error.
+//  · Si otro usuario guardó antes (conflicto), se recargan los datos y se vuelve a
+//    aplicar el cambio sobre los datos frescos (hasta 3 intentos). Así una factura
+//    nueva nunca se pierde y su número se recalcula sobre la lista real.
+//  · Si no se puede guardar, el cambio se deshace en memoria y se devuelve
+//    { ok: false, error } para que la pantalla avise y conserve el formulario.
+// Los guardados se ejecutan en cola, uno detrás de otro, para no pisarse entre sí.
+let colaGuardado = Promise.resolve();
+function guardarCambio(aplicarCambio) {
+    const tarea = colaGuardado.then(() => ejecutarGuardado(aplicarCambio));
+    colaGuardado = tarea.catch(() => {});
+    return tarea;
+}
+async function ejecutarGuardado(aplicarCambio) {
+    // Nunca enviar datos sin sesión, ni antes de haberlos cargado del servidor
+    // (los arrays vacíos sobreescribirían y borrarían todo).
+    if (!authToken) return { ok: false, error: 'No hay sesión activa. Vuelve a iniciar sesión.' };
+    if (!datosYaCargados && !(await sincronizarEnSegundoPlano())) {
+        return { ok: false, error: 'Todavía no se han cargado los datos del servidor. Inténtalo de nuevo en unos segundos.' };
+    }
+    const MAX_INTENTOS = 3;
+    for (let intento = 1; intento <= MAX_INTENTOS; intento++) {
+        const copia = { clientes: structuredClone(clientes), facturas: structuredClone(facturas) };
+        let resultado;
+        try {
+            resultado = aplicarCambio ? aplicarCambio() : undefined;
+        } catch (e) {
+            clientes = copia.clientes; facturas = copia.facturas;
+            return { ok: false, error: e.message };
         }
-        if (!response.ok) {
-            const errData = await response.json().catch(() => ({}));
-            console.warn('[Disco] Error al guardar datos:', response.status, errData.error || '');
-            return;
-        }
-        const okData = await response.json().catch(() => ({}));
-        if (okData.version) datosVersion = okData.version; // Actualizar a la versión recién guardada
-        // El servidor devuelve las facturas con hashes SHA-256 asignados; actualizar local
-        if (okData.facturas && Array.isArray(okData.facturas)) {
-            facturas = okData.facturas;
+        const r = await enviarDatosAlServidor();
+        if (r.ok) {
             actualizarTablas();
+            return { ok: true, resultado };
         }
-        showToast('Datos guardados correctamente', 'success', 2500);
-    } catch (error) {
-        console.error("Error guardando datos:", error);
-        showToast('Error al guardar los datos', 'error');
+        // No se guardó: deshacer el cambio en memoria
+        clientes = copia.clientes; facturas = copia.facturas;
+        if (r.conflicto && intento < MAX_INTENTOS && await sincronizarEnSegundoPlano()) {
+            console.warn(`[Guardado] Otro usuario guardó antes. Reintentando sobre datos actualizados (${intento}/${MAX_INTENTOS - 1})…`);
+            continue;
+        }
+        actualizarTablas();
+        return { ok: false, error: r.error || 'No se pudo guardar.' };
     }
 }
+
+// Aviso estándar cuando un guardado falla
+function avisarErrorGuardado(titulo, error) {
+    return Swal.fire({
+        icon: 'error',
+        title: titulo || 'No se ha guardado',
+        html: `${escaparHTML(error || 'Error desconocido.')}<br><br><span style="font-size:13px;color:#64748b">Los cambios NO se han guardado. Puedes volver a intentarlo.</span>`,
+        confirmButtonColor: '#7c3ae3'
+    });
+}
+function escaparHTML(s) {
+    return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+// Compatibilidad: guardar sin cambio previo (p. ej. para que el servidor selle facturas)
+async function guardarDatosEnDisco() {
+    const r = await guardarCambio(null);
+    if (!r.ok) console.warn('[Guardado] No se pudo guardar:', r.error);
+    return r;
+}
+window.guardarGlobal = guardarDatosEnDisco;
+
+// API de clientes para el módulo de logística (mismo guardado seguro que facturación)
+window.crearClienteApp = async function (datos) {
+    const cliente = { ...datos, id: datos.id || generarIdCliente() };
+    const r = await guardarCambio(() => { clientes.push(cliente); });
+    return { ...r, cliente };
+};
+window.actualizarClienteApp = async function (id, datos) {
+    if (!id || String(id).startsWith('fac-')) {
+        return { ok: false, error: 'Este cliente todavía no tiene identificador: hay que reiniciar el servidor para completar la actualización.' };
+    }
+    return guardarCambio(() => {
+        const idx = clientes.findIndex(c => c.id === id);
+        if (idx === -1) throw new Error('Este cliente ya no existe (puede que otro usuario lo haya borrado).');
+        clientes[idx] = { ...clientes[idx], ...datos, id };
+    });
+};
 
 // --- NAVEGACIÓN ---
 function navigate(viewId, btnElement) {
@@ -734,7 +831,7 @@ function navigate(viewId, btnElement) {
     if (viewId === 'actualizaciones') actCargarHistorial();
     if (viewId === 'nueva-factura') {
         renderSelectClientes();
-        document.getElementById('next-invoice-id').innerText = `INV-${String(facturas.length + 1).padStart(3, '0')}`;
+        document.getElementById('next-invoice-id').innerText = numeroFactura(siguienteIdFactura());
     }
     if (viewId === 'nuevo-presupuesto') {
         renderSelectClientesPresupuesto();
@@ -859,9 +956,10 @@ setupLabels(''); // Para el modal de nuevo cliente
 setupLabels('edit-'); // Para la ficha de edición
 
 // Guardar Nuevo Cliente
-document.getElementById('form-cliente').addEventListener('submit', function(e) {
+document.getElementById('form-cliente').addEventListener('submit', async function(e) {
     e.preventDefault();
     const nuevoCliente = {
+        id:     generarIdCliente(),
         tipo:   document.getElementById('cli-tipo').value,
         nombre: document.getElementById('cli-nombre').value,
         nif:    document.getElementById('cli-nif').value,
@@ -874,9 +972,8 @@ document.getElementById('form-cliente').addEventListener('submit', function(e) {
         prov:   (document.getElementById('cli-prov-nuevo') || {}).value || 'Sin especificar'
     };
 
-    clientes.push(nuevoCliente);
-    guardarDatosEnDisco();
-    actualizarTablas();
+    const r = await guardarCambio(() => { clientes.push(nuevoCliente); });
+    if (!r.ok) return avisarErrorGuardado('No se ha registrado el cliente', r.error);
     this.reset();
     // Volver al listado y mostrar toast en vez de Swal
     navigate('clientes');
@@ -884,11 +981,12 @@ document.getElementById('form-cliente').addEventListener('submit', function(e) {
 });
 
 // Guardar Cambios en Cliente Existente
-document.getElementById('form-editar-cliente').addEventListener('submit', function(e) {
+document.getElementById('form-editar-cliente').addEventListener('submit', async function(e) {
     e.preventDefault();
     if (clienteActualIndex === null) return;
-    
-    const oldNif = clientes[clienteActualIndex].nif;
+    if (!clienteActualId) return avisarClienteSinId();
+    const idCliente = clienteActualId;
+
     const datosModificados = {
         tipo: document.getElementById('edit-cli-tipo').value,
         nombre: document.getElementById('edit-cli-nombre').value,
@@ -901,17 +999,23 @@ document.getElementById('form-editar-cliente').addEventListener('submit', functi
         pob: document.getElementById('edit-cli-pob').value
     };
 
-    clientes[clienteActualIndex] = datosModificados;
-    
-    // Actualizar historial de facturas si cambió el NIF (referencia lógica)
-    facturas.forEach(f => {
-        if (f.cliente.nif === oldNif) f.cliente = { ...datosModificados };
+    const r = await guardarCambio(() => {
+        const idx = clientes.findIndex(c => c.id === idCliente);
+        if (idx === -1) throw new Error('Este cliente ya no existe (puede que otro usuario lo haya borrado).');
+        const oldNif = clientes[idx].nif;
+        // Conservar id y campos que este formulario no edita (p. ej. provincia)
+        const actualizado = { ...clientes[idx], ...datosModificados };
+        clientes[idx] = actualizado;
+        // Actualizar historial de facturas si cambió el NIF (referencia lógica)
+        facturas.forEach(f => {
+            if (f.cliente.nif === oldNif) f.cliente = { ...actualizado };
+        });
     });
+    if (!r.ok) return avisarErrorGuardado('No se han guardado los cambios del cliente', r.error);
 
-    guardarDatosEnDisco();
-    actualizarTablas();
-    verCliente(clienteActualIndex); // Refrescar vista
-    
+    const idxActual = clientes.findIndex(c => c.id === idCliente);
+    if (idxActual !== -1) verCliente(idxActual); // Refrescar vista
+
     Swal.fire({
         title: 'Perfil Actualizado',
         icon: 'success',
@@ -925,6 +1029,7 @@ document.getElementById('form-editar-cliente').addEventListener('submit', functi
 function verCliente(index) {
     clienteActualIndex = index;
     const cli = clientes[index];
+    clienteActualId = cli ? cli.id : null;
 
     // Rellenar Ficha — cabecera
     document.getElementById('cli-view-nombre').innerText = cli.nombre;
@@ -952,16 +1057,17 @@ function verCliente(index) {
         dirTxt.textContent = partes.length ? partes.join(', ') : '—';
     }
 
-    // Rellenar Formulario de Edición
-    document.getElementById('edit-cli-tipo').value = cli.tipo;
-    document.getElementById('edit-cli-nombre').value = cli.nombre;
-    document.getElementById('edit-cli-nif').value = cli.nif;
-    document.getElementById('edit-cli-pago').value = cli.pago;
-    document.getElementById('edit-cli-email').value = cli.email;
-    document.getElementById('edit-cli-tlf').value = cli.tlf;
-    document.getElementById('edit-cli-dir').value = cli.dir;
-    document.getElementById('edit-cli-cp').value = cli.cp;
-    document.getElementById('edit-cli-pob').value = cli.pob;
+    // Rellenar Formulario de Edición (los campos que falten quedan vacíos, no con el texto "undefined",
+    // que además bloqueaba el guardado por no ser un email válido)
+    document.getElementById('edit-cli-tipo').value = cli.tipo || '';
+    document.getElementById('edit-cli-nombre').value = cli.nombre || '';
+    document.getElementById('edit-cli-nif').value = cli.nif || '';
+    document.getElementById('edit-cli-pago').value = cli.pago || '';
+    document.getElementById('edit-cli-email').value = cli.email || '';
+    document.getElementById('edit-cli-tlf').value = cli.tlf || '';
+    document.getElementById('edit-cli-dir').value = cli.dir || '';
+    document.getElementById('edit-cli-cp').value = cli.cp || '';
+    document.getElementById('edit-cli-pob').value = cli.pob || '';
 
     // Cargar historial de Facturas del cliente
     const histFacturas = facturas.filter(f => f.cliente.nif === cli.nif);
@@ -1017,26 +1123,85 @@ function verCliente(index) {
     navigate('ficha-cliente');
 }
 
+// Si un cliente no tiene id es que el servidor aún no se ha reiniciado con esta versión
+function avisarClienteSinId() {
+    Swal.fire({
+        icon: 'warning',
+        title: 'Actualización incompleta',
+        text: 'Este cliente todavía no tiene identificador. Hay que reiniciar el servidor para completar la actualización antes de modificar o borrar clientes.',
+        confirmButtonColor: '#7c3ae3'
+    });
+}
+
 function borrarCliente(index, e) {
     if (e) e.stopPropagation();
-    Swal.fire({
+    const cli = clientes[index];
+    if (!cli) return;
+    if (!cli.id) return avisarClienteSinId();
+    borrarClientePorId(cli.id);
+}
+
+// Cuenta dónde se usa un cliente: facturas (por id o NIF) y envíos/palets de logística
+async function contarUsosCliente(cli) {
+    const nFacturas = facturas.filter(f =>
+        (f.cliente?.id && f.cliente.id === cli.id) || (cli.nif && f.cliente?.nif === cli.nif)
+    ).length;
+    const res = await fetch('/api/logistica/datos');
+    if (!res.ok) throw new Error('No se pudo comprobar si el cliente tiene envíos o palets.');
+    const log = await res.json();
+    const nEnvios = (log.envios || []).filter(s => s.client_id === cli.id).length;
+    const nPalets = (log.palets || []).filter(p => p.client_id === cli.id).length;
+    return { facturas: nFacturas, envios: nEnvios, palets: nPalets };
+}
+
+// Borrado de cliente compartido por facturación y logística. Devuelve true si se borró.
+async function borrarClientePorId(id) {
+    if (!id || String(id).startsWith('fac-')) { avisarClienteSinId(); return false; }
+    const cli = clientes.find(c => c.id === id);
+    if (!cli) return false;
+
+    let usos;
+    try {
+        usos = await contarUsosCliente(cli);
+    } catch (err) {
+        Swal.fire({ icon: 'error', title: 'No se puede eliminar ahora', text: err.message, confirmButtonColor: '#7c3ae3' });
+        return false;
+    }
+    if (usos.envios + usos.palets > 0) {
+        Swal.fire({
+            icon: 'error',
+            title: 'Cliente en uso',
+            html: `<b>${escaparHTML(cli.nombre)}</b> tiene ${usos.envios} envío(s) y ${usos.palets} palet(s) en logística.<br><br>` +
+                  'No se puede eliminar mientras tenga envíos o palets asociados.',
+            confirmButtonColor: '#7c3ae3'
+        });
+        return false;
+    }
+
+    const result = await Swal.fire({
         title: '¿Eliminar cliente?',
-        text: "Esta acción no se puede deshacer.",
+        html: usos.facturas > 0
+            ? `<b>${escaparHTML(cli.nombre)}</b> tiene ${usos.facturas} factura(s). Las facturas conservan sus datos, pero el cliente desaparecerá del directorio.<br><br>Esta acción no se puede deshacer.`
+            : 'Esta acción no se puede deshacer.',
         icon: 'warning',
         showCancelButton: true,
         confirmButtonColor: '#ef4444',
         cancelButtonColor: '#334155',
         confirmButtonText: 'Sí, eliminar',
         cancelButtonText: 'Cancelar'
-    }).then((result) => {
-        if (result.isConfirmed) {
-            clientes.splice(index, 1);
-            guardarDatosEnDisco();
-            actualizarTablas();
-            if (clienteActualIndex === index) navigate('clientes');
-        }
     });
+    if (!result.isConfirmed) return false;
+
+    const r = await guardarCambio(() => {
+        const idx = clientes.findIndex(c => c.id === id);
+        if (idx !== -1) clientes.splice(idx, 1);
+    });
+    if (!r.ok) { avisarErrorGuardado('No se ha eliminado el cliente', r.error); return false; }
+    if (clienteActualId === id) navigate('clientes');
+    showToast(`Cliente "${cli.nombre}" eliminado`, 'success');
+    return true;
 }
+window.borrarClientePorId = borrarClientePorId;
 
 // --- LÓGICA DE FACTURACIÓN ---
 let lineasCount = 0;
@@ -1123,46 +1288,57 @@ document.getElementById('form-factura').addEventListener('submit', function(e) {
     const { subtotal, iva, total } = calcularTotales();
     const ivaPorcentaje = parseFloat(document.getElementById('fac-iva-porcentaje').value) || 0;
     const esEdicion = facturaEnEdicionIndex !== null;
+    // Capturar ya el cliente y la factura en edición: si llegan datos de otro usuario
+    // mientras se confirma, los índices pueden cambiar.
+    const clienteSel = { ...clientes[indexCli] };
+    const idEnEdicion = esEdicion ? facturas[facturaEnEdicionIndex]?.id : null;
 
     // Confirmación antes de emitir/guardar
     Swal.fire({
         title: esEdicion ? '¿Guardar los cambios?' : '¿Emitir esta factura?',
-        html: `Cliente: <b>${clientes[indexCli].nombre}</b><br>` +
+        html: `Cliente: <b>${escaparHTML(clienteSel.nombre)}</b><br>` +
               `Total: <b>${total.toFixed(2)} €</b> <span style="color:#94a3b8">(IVA ${ivaPorcentaje}%)</span>`,
         icon: 'question',
         showCancelButton: true,
         confirmButtonColor: '#7c3ae3',
         cancelButtonColor: '#64748b',
         confirmButtonText: esEdicion ? 'Sí, guardar cambios' : 'Sí, emitir factura',
-        cancelButtonText: 'Cancelar'
-    }).then((result) => {
-        if (!result.isConfirmed) return;
-
-        let mensajeExito = '';
-        if (esEdicion) {
-            // En modo Edición
-            facturas[facturaEnEdicionIndex].cliente = { ...clientes[indexCli] };
-            facturas[facturaEnEdicionIndex].conceptos = concepts;
-            facturas[facturaEnEdicionIndex].subtotal = subtotal;
-            facturas[facturaEnEdicionIndex].iva = iva;
-            facturas[facturaEnEdicionIndex].ivaPorcentaje = ivaPorcentaje;
-            facturas[facturaEnEdicionIndex].total = total;
-            // Mantenemos misma ID y fecha original
-            mensajeExito = 'Cambios guardados correctamente.';
-        } else {
-            // Nueva Factura
+        cancelButtonText: 'Cancelar',
+        showLoaderOnConfirm: true,
+        allowOutsideClick: () => !Swal.isLoading(),
+        // Guardar DENTRO de la confirmación: el éxito solo se muestra si el servidor lo confirma
+        preConfirm: () => guardarCambio(() => {
+            if (esEdicion) {
+                const f = facturas.find(x => x.id === idEnEdicion);
+                if (!f) throw new Error('La factura que estabas editando ya no existe.');
+                if (f.hash) throw new Error('Esta factura ya está sellada y no puede modificarse.');
+                // Mantenemos misma ID y fecha original
+                Object.assign(f, { cliente: clienteSel, conceptos: concepts, subtotal, iva, ivaPorcentaje, total });
+                return f;
+            }
+            // Nueva factura: el número se calcula sobre la lista real del servidor
+            // (si hay que reintentar por conflicto, se recalcula con los datos frescos)
             const nuevaFactura = {
-                id: facturas.length > 0 ? facturas[facturas.length-1].id + 1 : 1, // ID auto incremental simple sin reuso
+                id: siguienteIdFactura(),
                 fecha: new Date().toISOString().split('T')[0], // ISO YYYY-MM-DD
-                cliente: { ...clientes[indexCli] },
-                conceptos: concepts,
+                cliente: { ...clienteSel },
+                conceptos: concepts.map(c => ({ ...c })),
                 subtotal, iva, ivaPorcentaje, total
             };
             facturas.push(nuevaFactura);
-            mensajeExito = 'La factura se ha emitido y guardado.';
+            return nuevaFactura;
+        })
+    }).then((result) => {
+        if (!result.isConfirmed) return;
+        const r = result.value;
+        if (!r || !r.ok) {
+            // El formulario NO se limpia: el usuario puede reintentar sin volver a teclear
+            avisarErrorGuardado(esEdicion ? 'No se han guardado los cambios' : 'La factura NO se ha emitido', r?.error);
+            return;
         }
-
-        guardarDatosEnDisco();
+        const mensajeExito = esEdicion
+            ? 'Cambios guardados correctamente.'
+            : `La factura ${numeroFactura(r.resultado.id)} se ha emitido y guardado.`;
 
         Swal.fire({
             title: esEdicion ? 'Factura Actualizada' : 'Factura Emitida',
@@ -2024,19 +2200,23 @@ function borrarFacturaLegal(index) {
         cancelButtonColor: '#334155',
         confirmButtonText: 'Sí, eliminar',
         cancelButtonText: 'Cancelar'
-    }).then((result) => {
-        if (result.isConfirmed) {
-            facturas.splice(index, 1);
-            guardarDatosEnDisco();
-            actualizarTablas();
-            Swal.fire({
-                title: 'Eliminada',
-                text: 'La factura ha sido borrada del sistema.',
-                icon: 'success',
-                timer: 2000,
-                showConfirmButton: false
-            });
-        }
+    }).then(async (result) => {
+        if (!result.isConfirmed) return;
+        const idBorrar = fCheck.id;
+        const r = await guardarCambio(() => {
+            const idx = facturas.findIndex(f => f.id === idBorrar);
+            if (idx === -1) return; // ya no existe
+            if (facturas[idx].hash) throw new Error('La factura ya está sellada y no puede eliminarse.');
+            facturas.splice(idx, 1);
+        });
+        if (!r.ok) return avisarErrorGuardado('No se ha eliminado la factura', r.error);
+        Swal.fire({
+            title: 'Eliminada',
+            text: 'La factura ha sido borrada del sistema.',
+            icon: 'success',
+            timer: 2000,
+            showConfirmButton: false
+        });
     });
 }
 
@@ -2390,11 +2570,16 @@ async function cargarUsuarios() {
         const rolLabel = rol => rol === 'superadmin' ? '<i class="fa-solid fa-crown"></i> Super' : rol === 'admin' ? '<i class="fa-solid fa-shield-halved"></i> Admin' : '<i class="fa-solid fa-user"></i> Regular';
 
         const yoUsername = localStorage.getItem('auth_username') || '';
+        // Un admin no puede gestionar cuentas superadmin ni crearlas (el servidor también lo impide)
+        const soySuperadmin = usuarioActualRol === 'superadmin';
+        const cardSuper = document.getElementById('usr-role-card-super');
+        if (cardSuper) cardSuper.style.display = soySuperadmin ? '' : 'none';
 
         tbody.innerHTML = users.map(u => {
             const rc = rolClass(u.rol);
             const isMe = u.username === yoUsername;
-            const isProtected = u.username === 'admin';
+            const puedoGestionar = u.rol !== 'superadmin' || soySuperadmin;
+            const isProtected = u.username === 'admin' || isMe || !puedoGestionar;
             const fecha = u.creado ? new Date(u.creado).toLocaleDateString('es-ES', {day:'numeric',month:'short',year:'numeric'}) : '—';
             return `
             <tr>
@@ -2410,7 +2595,7 @@ async function cargarUsuarios() {
                 <td><span class="usr-role-badge usr-role-badge--${rc}">${rolLabel(u.rol)}</span></td>
                 <td>
                     <div class="usr-row-actions" style="justify-content:flex-end">
-                        <button onclick="resetearPassword('${u.username}')" class="usr-action-btn" title="Restablecer contraseña"><i class="fa-solid fa-key"></i></button>
+                        ${puedoGestionar ? `<button onclick="resetearPassword('${u.username}')" class="usr-action-btn" title="Restablecer contraseña"><i class="fa-solid fa-key"></i></button>` : ''}
                         ${!isProtected ? `<button onclick="borrarUsuario('${u.username}')" class="usr-action-btn danger" title="Eliminar usuario"><i class="fa-solid fa-trash-can"></i></button>` : `<span class="usr-action-btn disabled" title="Usuario protegido"><i class="fa-solid fa-shield"></i></span>`}
                     </div>
                 </td>
@@ -2473,7 +2658,7 @@ if (formUsuario) {
 async function resetearPassword(username) {
     const { value: nueva } = await Swal.fire({
         title: `Restablecer contraseña`,
-        html: `Define una nueva contraseña para <b>${username}</b>.<br><span class="text-xs text-slate-500">Por seguridad, la contraseña anterior no puede mostrarse.</span>`,
+        html: `Define una nueva contraseña para <b>${escaparHTML(username)}</b>.<br><span class="text-xs text-slate-500">Mínimo 10 caracteres con mayúscula, minúscula, número y símbolo. Se le pedirá cambiarla al entrar.</span>`,
         input: 'password',
         inputplaceholder: 'Nueva contraseña',
         inputAttributes: { autocomplete: 'new-password' },
@@ -2506,7 +2691,7 @@ async function borrarUsuario(username) {
         title: '¿Borrar usuario?', icon: 'warning', showCancelButton: true
     });
     if (res.isConfirmed) {
-        const req = await fetch('/api/usuarios/' + username, { method: 'DELETE' });
+        const req = await fetch('/api/usuarios/' + encodeURIComponent(username), { method: 'DELETE' });
         const data = await req.json();
         if (data.success) cargarUsuarios();
         else Swal.fire('Error', data.error || 'Error al borrar', 'error');
@@ -2829,8 +3014,12 @@ async function verificarSesionAlArranque() {
             clientes = data.clientes || [];
             facturas = data.facturas || [];
             migrarFechasAISO(facturas); // Migrar fechas antiguas d/m/aaaa → ISO
+            // Versión para el control de concurrencia (antes no se guardaba aquí y, tras
+            // recargar la página, los guardados se aceptaban aunque pisaran a otro usuario)
+            datosVersion = data.version ?? datosVersion;
             datosYaCargados = true; // ✅ Datos cargados, ya es seguro guardar
-            
+            cargarPresupuestosDelServidor();
+
             document.getElementById('auth-overlay').classList.add('hidden');
             
             const dropUser = document.getElementById('dropdown-username');
@@ -3114,7 +3303,7 @@ async function cargarPresupuestosDelServidor() {
         if (res.ok) {
             const data = await res.json();
             // Solo actualizar si la respuesta es un array válido — nunca borrar con un error
-            if (Array.isArray(data)) { presupuestos = data; migrarFechasAISO(presupuestos); }
+            if (Array.isArray(data)) { presupuestos = data; migrarFechasAISO(presupuestos); presupuestosCargados = true; }
         }
         // Si la respuesta no es ok (401, 500…) conservar los presupuestos que ya hay en memoria
     } catch(e) {
@@ -3123,16 +3312,26 @@ async function cargarPresupuestosDelServidor() {
     }
 }
 
+// Devuelve { ok, error }
 async function guardarPresupuestosEnServidor() {
-    if (!authToken || !datosYaCargados) return;
+    if (!authToken) return { ok: false, error: 'No hay sesión activa. Vuelve a iniciar sesión.' };
+    if (!presupuestosCargados) {
+        return { ok: false, error: 'Los presupuestos aún no se han cargado del servidor. Recarga la página e inténtalo de nuevo.' };
+    }
     try {
-        await fetch('/api/presupuestos', {
+        const res = await fetch('/api/presupuestos', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(presupuestos)
         });
+        if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            return { ok: false, error: data.error || `El servidor rechazó el guardado (error ${res.status}).` };
+        }
+        return { ok: true };
     } catch(e) {
         console.error('[Presupuestos] Error guardando:', e.message);
+        return { ok: false, error: 'No se pudo conectar con el servidor. Comprueba la red e inténtalo de nuevo.' };
     }
 }
 
@@ -3192,8 +3391,11 @@ function renderSelectClientesPresupuesto() {
 }
 
 // Submit del formulario de presupuesto
-document.getElementById('form-presupuesto').addEventListener('submit', function(e) {
+document.getElementById('form-presupuesto').addEventListener('submit', async function(e) {
     e.preventDefault();
+    // Asegurar que trabajamos sobre la lista real (si no, el id y el guardado partirían de una lista vacía)
+    if (!presupuestosCargados) await cargarPresupuestosDelServidor();
+    if (!presupuestosCargados) return avisarErrorGuardado('No se ha guardado el presupuesto', 'No se pudieron cargar los presupuestos del servidor.');
     const indexCli = document.getElementById('pres-cliente').value;
     if (!indexCli && indexCli !== 0) return Swal.fire('Error', 'Debes seleccionar un cliente.', 'warning');
 
@@ -3217,14 +3419,19 @@ document.getElementById('form-presupuesto').addEventListener('submit', function(
         presupuestos[presupuestoEnEdicionIndex].total = total;
     } else {
         presupuestos.push({
-            id: presupuestos.length > 0 ? presupuestos[presupuestos.length - 1].id + 1 : 1,
+            id: presupuestos.reduce((max, p) => Math.max(max, Number(p.id) || 0), 0) + 1,
             fecha: new Date().toISOString().split('T')[0], // ISO YYYY-MM-DD
             cliente: { ...clientes[indexCli] },
             conceptos, subtotal, iva, ivaPorcentaje, total
         });
     }
 
-    guardarPresupuestosEnServidor();
+    const rp = await guardarPresupuestosEnServidor();
+    if (!rp.ok) {
+        // Volver a la lista del servidor; el formulario conserva lo escrito para reintentar
+        await cargarPresupuestosDelServidor();
+        return avisarErrorGuardado('No se ha guardado el presupuesto', rp.error);
+    }
 
     Swal.fire({
         title: presupuestoEnEdicionIndex !== null ? 'Presupuesto Actualizado' : 'Presupuesto Guardado',
@@ -3599,40 +3806,52 @@ function aceptarPresupuesto(index) {
         cancelButtonColor: '#334155',
         confirmButtonText: '<i class="fa-solid fa-circle-check mr-2"></i>Sí, aceptar',
         cancelButtonText: 'Cancelar'
-    }).then(result => {
+    }).then(async result => {
         if (!result.isConfirmed) return;
 
-        // 1. Marcar presupuesto como aceptado
-        presupuestos[index].estado = 'aceptado';
-        presupuestos[index].facturaId = null; // se rellenará abajo
+        // 1. Crear y GUARDAR la factura primero. Si falla, el presupuesto no se toca.
+        const r = await guardarCambio(() => {
+            const nueva = {
+                id: siguienteIdFactura(),
+                fecha: new Date().toISOString().split('T')[0], // ISO YYYY-MM-DD
+                cliente: { ...p.cliente },
+                conceptos: p.conceptos.map(c => ({ ...c })),
+                subtotal: p.subtotal,
+                iva: p.iva,
+                ivaPorcentaje: p.ivaPorcentaje,
+                total: p.total,
+                origenPresupuesto: `PRES-${String(p.id).padStart(3, '0')}` // referencia al presupuesto original
+            };
+            facturas.push(nueva);
+            return nueva;
+        });
+        if (!r.ok) return avisarErrorGuardado('No se ha creado la factura', r.error);
+        const nuevaFactura = r.resultado;
 
-        // 2. Crear la factura a partir del presupuesto
-        const nuevaFactura = {
-            id: facturas.length > 0 ? facturas[facturas.length - 1].id + 1 : 1,
-            fecha: new Date().toISOString().split('T')[0], // ISO YYYY-MM-DD
-            cliente: { ...p.cliente },
-            conceptos: p.conceptos.map(c => ({ ...c })),
-            subtotal: p.subtotal,
-            iva: p.iva,
-            ivaPorcentaje: p.ivaPorcentaje,
-            total: p.total,
-            origenPresupuesto: `PRES-${String(p.id).padStart(3, '0')}` // referencia al presupuesto original
-        };
-        facturas.push(nuevaFactura);
-        presupuestos[index].facturaId = nuevaFactura.id; // vincular
+        // 2. Marcar el presupuesto como aceptado y vincularlo a la factura
+        const pres = presupuestos.find(x => x.id === p.id) || p;
+        pres.estado = 'aceptado';
+        pres.facturaId = nuevaFactura.id;
+        const rp = await guardarPresupuestosEnServidor();
 
-        // 3. Guardar todo
-        guardarDatosEnDisco();          // guarda facturas (y clientes)
-        guardarPresupuestosEnServidor(); // guarda presupuestos
-
-        // 4. Refrescar UI
+        // 3. Refrescar UI
         renderTablaPresupuestos();
         actualizarTablas();
         actualizarDashboard();
 
+        if (!rp.ok) {
+            Swal.fire({
+                icon: 'warning',
+                title: 'Factura creada, presupuesto sin actualizar',
+                html: `Se creó la factura <strong>${numeroFactura(nuevaFactura.id)}</strong>, pero no se pudo marcar el presupuesto como aceptado:<br>${escaparHTML(rp.error)}<br><br>No vuelvas a aceptarlo para no duplicar la factura.`,
+                confirmButtonColor: '#7c3ae3'
+            });
+            return;
+        }
+
         Swal.fire({
             title: '¡Presupuesto Aceptado!',
-            html: `Se ha creado la factura <strong>INV-${String(nuevaFactura.id).padStart(5, '0')}</strong> para <strong>${p.cliente.nombre}</strong> correctamente.`,
+            html: `Se ha creado la factura <strong>${numeroFactura(nuevaFactura.id)}</strong> para <strong>${escaparHTML(p.cliente.nombre)}</strong> correctamente.`,
             icon: 'success',
             confirmButtonColor: '#059669',
             confirmButtonText: 'Ver Facturas'
@@ -3659,10 +3878,15 @@ function rechazarPresupuesto(index) {
         cancelButtonColor: '#334155',
         confirmButtonText: '<i class="fa-solid fa-circle-xmark mr-2"></i>Sí, rechazar',
         cancelButtonText: 'Cancelar'
-    }).then(result => {
+    }).then(async result => {
         if (!result.isConfirmed) return;
         presupuestos[index].estado = 'rechazado';
-        guardarPresupuestosEnServidor();
+        const rp = await guardarPresupuestosEnServidor();
+        if (!rp.ok) {
+            await cargarPresupuestosDelServidor();
+            renderTablaPresupuestos();
+            return avisarErrorGuardado('No se ha rechazado el presupuesto', rp.error);
+        }
         renderTablaPresupuestos();
         Swal.fire({
             title: 'Presupuesto Rechazado',
@@ -3685,13 +3909,17 @@ function borrarPresupuesto(index) {
         cancelButtonColor: '#334155',
         confirmButtonText: 'Sí, eliminar',
         cancelButtonText: 'Cancelar'
-    }).then(result => {
-        if (result.isConfirmed) {
-            presupuestos.splice(index, 1);
-            guardarPresupuestosEnServidor();
+    }).then(async result => {
+        if (!result.isConfirmed) return;
+        presupuestos.splice(index, 1);
+        const rp = await guardarPresupuestosEnServidor();
+        if (!rp.ok) {
+            await cargarPresupuestosDelServidor();
             renderTablaPresupuestos();
-            Swal.fire({ title: 'Eliminado', icon: 'success', timer: 1500, showConfirmButton: false });
+            return avisarErrorGuardado('No se ha eliminado el presupuesto', rp.error);
         }
+        renderTablaPresupuestos();
+        Swal.fire({ title: 'Eliminado', icon: 'success', timer: 1500, showConfirmButton: false });
     });
 }
 // ══════════════════════════════════════════════════════════════════════════════

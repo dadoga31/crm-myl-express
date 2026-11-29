@@ -10,7 +10,7 @@ const { abrirEImportar } = require('./db_sqlite');
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '50mb' }));
 app.use(express.static('public', { etag: false, maxAge: 0, setHeaders: (res) => { res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate'); } })); // Sirve la interfaz gráfica sin caché
@@ -31,26 +31,84 @@ if (migrado) {
     console.log('[Sistema] Datos migrados a SQLite. El fichero base_de_datos.json se conserva como copia de seguridad.');
 }
 
-// Asegurar usuarios por defecto (misma lógica de seguridad que antes)
+// ─── USUARIOS POR DEFECTO ────────────────────────────────────────────────────
+// Instalación nueva (sin usuarios): se crea admin/admin, obligado a cambiarla al entrar.
+// El superadmin NUNCA se crea con una contraseña conocida: si falta, se genera una
+// contraseña aleatoria que solo aparece en el log del servidor (consola / daemon/*.out.log).
 if (dbData.usuarios.length === 0) {
     dbData.usuarios.push({
-        id: crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(),
+        id: crypto.randomUUID(),
         username: 'admin',
         password: hashPassword('admin'),
         rol: 'admin',
-        creado: new Date().toISOString()
+        creado: new Date().toISOString(),
+        must_change_password: true
     });
-    console.log('[Sistema] Usuario admin por defecto creado.');
+    console.log('[Sistema] Usuario admin por defecto creado (contraseña "admin", se pedirá cambiarla al entrar).');
 }
 if (!dbData.usuarios.some(u => u.rol === 'superadmin')) {
+    const passTemporal = passwordAleatoria();
+    const nombre = dbData.usuarios.some(u => u.username === 'superadmin')
+        ? 'superadmin-' + crypto.randomBytes(2).toString('hex')
+        : 'superadmin';
     dbData.usuarios.push({
-        id: crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(),
-        username: 'superadmin',
-        password: hashPassword('superadmin123'),
+        id: crypto.randomUUID(),
+        username: nombre,
+        password: hashPassword(passTemporal),
         rol: 'superadmin',
-        creado: new Date().toISOString()
+        creado: new Date().toISOString(),
+        must_change_password: true
     });
-    console.log('[Sistema] Usuario superadmin creado automáticamente.');
+    console.log(`[Sistema] No había superadmin: creado "${nombre}" con contraseña temporal: ${passTemporal}`);
+    console.log('[Sistema] Se pedirá cambiarla en el primer inicio de sesión.');
+}
+// Cuentas que todavía conservan la contraseña de fábrica → obligar a cambiarla.
+for (const [usuario, passFabrica] of [['admin', 'admin'], ['superadmin', 'superadmin123']]) {
+    const u = dbData.usuarios.find(x => x.username === usuario);
+    if (u && !u.must_change_password && verifyPassword(passFabrica, u.password)) {
+        u.must_change_password = true;
+        console.warn(`[Seguridad] "${usuario}" usa la contraseña de fábrica: se exigirá cambiarla en el próximo inicio de sesión.`);
+    }
+}
+
+// ─── IDS ESTABLES DE CLIENTES ────────────────────────────────────────────────
+// Antes los clientes no tenían id y logística los referenciaba por su posición en
+// la lista ('fac-<índice>'), así que borrar un cliente reasignaba sus envíos y
+// palets a otro. Ahora cada cliente tiene un id propio ('cli-…').
+function nuevoIdCliente() {
+    return 'cli-' + crypto.randomBytes(8).toString('hex');
+}
+function asegurarIdsClientes(clientes) {
+    let cambios = 0;
+    for (const c of clientes) {
+        if (c && !c.id) { c.id = nuevoIdCliente(); cambios++; }
+    }
+    return cambios;
+}
+// Traduce referencias antiguas 'fac-<índice>' al id real del cliente en esa posición.
+function migrarReferenciasClienteLogistica(logistica, clientes) {
+    let cambios = 0;
+    for (const lista of [logistica?.envios, logistica?.palets]) {
+        if (!Array.isArray(lista)) continue;
+        for (const item of lista) {
+            const m = typeof item?.client_id === 'string' && item.client_id.match(/^fac-(\d+)$/);
+            if (!m) continue;
+            const cli = clientes[Number(m[1])];
+            if (cli && cli.id) { item.client_id = cli.id; cambios++; }
+        }
+    }
+    return cambios;
+}
+if (dbData.clientes.some(c => c && !c.id)) {
+    // Copia de seguridad del estado previo, por si hubiera que revisar la migración
+    try {
+        if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir);
+        const fecha = new Date().toISOString().replace(/[:.]/g, '-');
+        fs.writeFileSync(path.join(backupDir, `backup_pre-migracion-ids_${fecha}.json`), JSON.stringify(dbData, null, 2));
+    } catch (e) { console.error('[Migración] No se pudo crear la copia previa:', e.message); }
+    const nuevosIds = asegurarIdsClientes(dbData.clientes);
+    const refs = migrarReferenciasClienteLogistica(dbData.logistica, dbData.clientes);
+    console.log(`[Migración] Clientes con id nuevo: ${nuevosIds}. Referencias de logística actualizadas: ${refs}.`);
 }
 
 if (!fs.existsSync(backupDir)) {
@@ -81,11 +139,31 @@ guardarDB();
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 horas
 const activeTokens = new Map();
 
-// Limpieza periódica de tokens expirados (cada 30 min)
+// Cierra todas las sesiones abiertas de un usuario (al borrarlo o cambiarle la contraseña)
+function revocarSesiones(username, exceptoToken = null) {
+    for (const [tkn, data] of activeTokens) {
+        if (data.username === username && tkn !== exceptoToken) activeTokens.delete(tkn);
+    }
+}
+
+// ─── LÍMITE DE INTENTOS DE LOGIN ─────────────────────────────────────────────
+// 5 fallos seguidos para el mismo usuario desde la misma IP → bloqueo de 15 min.
+const LOGIN_MAX_FALLOS = 5;
+const LOGIN_BLOQUEO_MS = 15 * 60 * 1000;
+const intentosLogin = new Map(); // "ip|usuario" -> { fallos, bloqueadoHasta, ultimo }
+
+function claveLogin(req, username) {
+    return `${req.ip}|${String(username || '').trim().toLowerCase()}`;
+}
+
+// Limpieza periódica de tokens expirados y contadores de login antiguos (cada 30 min)
 setInterval(() => {
     const now = Date.now();
     for (const [tkn, data] of activeTokens) {
         if (now > data.expiresAt) activeTokens.delete(tkn);
+    }
+    for (const [clave, info] of intentosLogin) {
+        if (now > info.bloqueadoHasta && now - info.ultimo > LOGIN_BLOQUEO_MS) intentosLogin.delete(clave);
     }
 }, 30 * 60 * 1000);
 
@@ -104,6 +182,20 @@ function hashPassword(plain) {
 }
 function esHash(stored) {
     return typeof stored === 'string' && stored.startsWith('scrypt$');
+}
+// Contraseña aleatoria que cumple la política (para cuentas creadas automáticamente)
+function passwordAleatoria() {
+    return crypto.randomBytes(9).toString('base64url') + 'Aa1!';
+}
+// Política de contraseñas. Devuelve el mensaje de error, o null si es válida.
+function errorPoliticaPassword(password) {
+    const p = String(password ?? '');
+    if (p.length < 10)           return 'La contraseña debe tener al menos 10 caracteres.';
+    if (!/[A-Z]/.test(p))        return 'La contraseña debe incluir al menos una mayúscula (A–Z).';
+    if (!/[a-z]/.test(p))        return 'La contraseña debe incluir al menos una minúscula (a–z).';
+    if (!/[0-9]/.test(p))        return 'La contraseña debe incluir al menos un número (0–9).';
+    if (!/[^a-zA-Z0-9]/.test(p)) return 'La contraseña debe incluir al menos un carácter especial (!@#$%…).';
+    return null;
 }
 function verifyPassword(plain, stored) {
     if (!esHash(stored)) {
@@ -140,8 +232,14 @@ function requireAuth(req, res, next) {
         return res.status(401).json({ success: false, error: 'Sesión expirada. Inicie sesión de nuevo.' });
     }
     req.usuarioLogueado = session.username;
+    req.token = token;
     next();
 }
+
+function usuarioDe(req) {
+    return dbData.usuarios.find(u => u.username === req.usuarioLogueado) || null;
+}
+const ROLES_VALIDOS = ['user', 'admin', 'superadmin'];
 
 // Middleware Admin Only (admin y superadmin tienen acceso)
 function requireAdmin(req, res, next) {
@@ -177,9 +275,20 @@ function registrarEvento(usuario, accion, info) {
 
 app.post('/api/login', (req, res) => {
     const { username, password } = req.body;
+    const clave = claveLogin(req, username);
+    const intento = intentosLogin.get(clave);
+    if (intento && Date.now() < intento.bloqueadoHasta) {
+        const minutos = Math.ceil((intento.bloqueadoHasta - Date.now()) / 60000);
+        return res.status(429).json({
+            success: false,
+            error: `Demasiados intentos fallidos. Espera ${minutos} minuto${minutos === 1 ? '' : 's'} antes de volver a intentarlo.`
+        });
+    }
+
     const user = dbData.usuarios.find(u => u.username === username);
 
     if (user && verifyPassword(password, user.password)) {
+        intentosLogin.delete(clave);
         // Migración perezosa: si la contraseña estaba en texto plano, hashearla ahora
         if (!esHash(user.password)) {
             user.password = hashPassword(password);
@@ -195,6 +304,17 @@ app.post('/api/login', (req, res) => {
             mustChangePassword: user.must_change_password === true
         });
     } else {
+        const info = intentosLogin.get(clave) || { fallos: 0, bloqueadoHasta: 0, ultimo: 0 };
+        // Si el bloqueo anterior ya pasó, empezar a contar de nuevo
+        if (info.bloqueadoHasta && Date.now() >= info.bloqueadoHasta) { info.fallos = 0; info.bloqueadoHasta = 0; }
+        info.fallos++;
+        info.ultimo = Date.now();
+        if (info.fallos >= LOGIN_MAX_FALLOS) {
+            info.bloqueadoHasta = Date.now() + LOGIN_BLOQUEO_MS;
+            registrarEvento(String(username || '(vacío)').slice(0, 60), 'LOGIN_BLOQUEADO',
+                `${info.fallos} intentos fallidos desde ${req.ip}. Bloqueado 15 minutos.`);
+        }
+        intentosLogin.set(clave, info);
         res.status(401).json({ success: false, error: 'Credenciales inválidas' });
     }
 });
@@ -223,14 +343,12 @@ app.put('/api/perfil', requireAuth, (req, res) => {
         if (!verifyPassword(currentPassword, dbData.usuarios[userIndex].password)) {
             return res.status(401).json({ success: false, error: 'La contraseña actual no es correcta.' });
         }
-        const p = String(password);
-        if (p.length < 10)              return res.status(400).json({ success: false, error: 'La contraseña debe tener al menos 10 caracteres.' });
-        if (!/[A-Z]/.test(p))           return res.status(400).json({ success: false, error: 'La contraseña debe incluir al menos una mayúscula (A–Z).' });
-        if (!/[a-z]/.test(p))           return res.status(400).json({ success: false, error: 'La contraseña debe incluir al menos una minúscula (a–z).' });
-        if (!/[0-9]/.test(p))           return res.status(400).json({ success: false, error: 'La contraseña debe incluir al menos un número (0–9).' });
-        if (!/[^a-zA-Z0-9]/.test(p))    return res.status(400).json({ success: false, error: 'La contraseña debe incluir al menos un carácter especial (!@#$%…).' });
+        const errPolitica = errorPoliticaPassword(password);
+        if (errPolitica) return res.status(400).json({ success: false, error: errPolitica });
         dbData.usuarios[userIndex].password = hashPassword(password);
         dbData.usuarios[userIndex].must_change_password = false; // primer login completado
+        // Cerrar las demás sesiones abiertas con la contraseña anterior (no la actual)
+        revocarSesiones(req.usuarioLogueado, req.token);
     }
 
     if (foto !== undefined) dbData.usuarios[userIndex].foto = foto;
@@ -247,36 +365,59 @@ app.get('/api/usuarios', requireAuth, requireAdmin, (req, res) => {
 });
 
 // Restablecer la contraseña de un usuario (solo admin/superadmin). No revela la anterior.
+// Un admin no puede tocar cuentas superadmin (evita escalar privilegios).
 app.put('/api/usuarios/:username/password', requireAuth, requireAdmin, (req, res) => {
     const { password } = req.body;
-    if (!password || !String(password).trim()) {
-        return res.status(400).json({ success: false, error: 'La nueva contraseña no puede estar vacía' });
-    }
     const idx = dbData.usuarios.findIndex(u => u.username.trim() === req.params.username.trim());
     if (idx === -1) {
         return res.status(404).json({ success: false, error: 'Usuario no encontrado' });
     }
-    dbData.usuarios[idx].password = hashPassword(password);
+    const objetivo = dbData.usuarios[idx];
+    const yo = usuarioDe(req);
+    if (objetivo.rol === 'superadmin' && yo?.rol !== 'superadmin') {
+        return res.status(403).json({ success: false, error: 'Solo un superadmin puede cambiar la contraseña de otro superadmin.' });
+    }
+    const errPolitica = errorPoliticaPassword(password);
+    if (errPolitica) return res.status(400).json({ success: false, error: errPolitica });
+
+    objetivo.password = hashPassword(password);
+    const esUnoMismo = objetivo.username === req.usuarioLogueado;
+    if (!esUnoMismo) {
+        objetivo.must_change_password = true;   // la contraseña la conoce quien la puso: que la cambie al entrar
+        revocarSesiones(objetivo.username);     // cerrar sus sesiones abiertas
+    }
     guardarDB();
-    registrarEvento(req.usuarioLogueado, 'PASSWORD_RESET', `Contraseña restablecida para ${dbData.usuarios[idx].username.trim()}`);
+    registrarEvento(req.usuarioLogueado, 'PASSWORD_RESET', `Contraseña restablecida para ${objetivo.username.trim()}`);
     res.json({ success: true });
 });
 
 app.post('/api/usuarios', requireAuth, requireAdmin, (req, res) => {
-    const { username: rawUsername, password, rol } = req.body;
+    const { username: rawUsername, password } = req.body;
+    const rol = req.body.rol || 'user';
     const username = (rawUsername || '').trim();
     if (!username) {
         return res.status(400).json({ success: false, error: 'El nombre de usuario no puede estar vacío' });
     }
+    if (!/^[\p{L}\p{N}._@-]{2,40}$/u.test(username)) {
+        return res.status(400).json({ success: false, error: 'El nombre de usuario solo puede tener letras, números y . _ - @ (entre 2 y 40 caracteres, sin espacios).' });
+    }
+    if (!ROLES_VALIDOS.includes(rol)) {
+        return res.status(400).json({ success: false, error: 'Rol no válido.' });
+    }
+    if (rol === 'superadmin' && usuarioDe(req)?.rol !== 'superadmin') {
+        return res.status(403).json({ success: false, error: 'Solo un superadmin puede crear otro superadmin.' });
+    }
+    const errPolitica = errorPoliticaPassword(password);
+    if (errPolitica) return res.status(400).json({ success: false, error: errPolitica });
     // Comparar sin espacios para evitar duplicados como "masiel" y "masiel "
     if (dbData.usuarios.find(u => u.username.trim().toLowerCase() === username.toLowerCase())) {
         return res.status(400).json({ success: false, error: 'Ya existe un usuario con ese nombre' });
     }
     dbData.usuarios.push({
-        id: Date.now().toString(),
+        id: crypto.randomUUID(),
         username,
         password: hashPassword(password),
-        rol: rol || 'user',
+        rol,
         creado: new Date().toISOString(),
         must_change_password: true   // fuerza cambio en primer login
     });
@@ -288,19 +429,28 @@ app.post('/api/usuarios', requireAuth, requireAdmin, (req, res) => {
 app.delete('/api/usuarios/:username', requireAuth, requireAdmin, (req, res) => {
     const username = req.params.username;
     if (username === 'admin') return res.status(400).json({ success: false, error: 'El admin por defecto no puede borrarse' });
-    if (username === req.usuarioLogueado) return res.status(400).json({ success: false, error: 'No puedes borrarte a ti mismo' });
-    
+    if (username.trim() === req.usuarioLogueado.trim()) return res.status(400).json({ success: false, error: 'No puedes borrarte a ti mismo' });
+
     // Buscar ignorando espacios sobrantes (ej: "masiel " == "masiel")
     const idx = dbData.usuarios.findIndex(u => u.username.trim() === username.trim());
-    if (idx !== -1) {
-        const nombreReal = dbData.usuarios[idx].username;
-        dbData.usuarios.splice(idx, 1);
-        guardarDB();
-        registrarEvento(req.usuarioLogueado, 'USER_DELETE', `Usuario borrado: ${nombreReal.trim()}`);
-        res.json({ success: true });
-    } else {
-        res.status(404).json({ success: false, error: 'Usuario no encontrado' });
+    if (idx === -1) {
+        return res.status(404).json({ success: false, error: 'Usuario no encontrado' });
     }
+    const objetivo = dbData.usuarios[idx];
+    if (objetivo.rol === 'superadmin') {
+        if (usuarioDe(req)?.rol !== 'superadmin') {
+            return res.status(403).json({ success: false, error: 'Solo un superadmin puede borrar a otro superadmin.' });
+        }
+        if (dbData.usuarios.filter(u => u.rol === 'superadmin').length <= 1) {
+            return res.status(400).json({ success: false, error: 'No se puede borrar el último superadmin.' });
+        }
+    }
+    const nombreReal = objetivo.username;
+    dbData.usuarios.splice(idx, 1);
+    revocarSesiones(nombreReal);
+    guardarDB();
+    registrarEvento(req.usuarioLogueado, 'USER_DELETE', `Usuario borrado: ${nombreReal.trim()}`);
+    res.json({ success: true });
 });
 
 app.get('/api/eventos', requireAuth, requireAdmin, (req, res) => {
@@ -355,8 +505,10 @@ app.post('/api/datos', requireAuth, (req, res) => {
     // Control de concurrencia ligero: si el cliente envía la versión sobre la que
     // cargó los datos y ya no coincide con la del servidor, otro usuario guardó antes.
     // Se rechaza para que el frontend recargue y no pise los cambios del otro.
+    // La versión es obligatoria: sin ella no se puede saber si el navegador trabaja
+    // sobre datos viejos (antes, tras recargar la página no se enviaba y se aceptaba todo).
     const baseVersion = req.body.baseVersion;
-    if (baseVersion !== undefined && baseVersion !== null && baseVersion !== datosVersion) {
+    if (baseVersion !== datosVersion) {
         console.warn(`[CONCURRENCIA] ${req.usuarioLogueado} intentó guardar sobre datos desactualizados (envió v${baseVersion}, actual v${datosVersion}).`);
         return res.status(409).json({
             success: false,
@@ -366,7 +518,17 @@ app.post('/api/datos', requireAuth, (req, res) => {
         });
     }
 
+    // Dos facturas con el mismo número nunca deben llegar a guardarse
+    const idsVistos = new Set();
+    for (const f of facturasEntrantes) {
+        if (idsVistos.has(f?.id)) {
+            return res.status(400).json({ success: false, error: `Número de factura duplicado (${f.id}). Recarga la página y vuelve a intentarlo.` });
+        }
+        idsVistos.add(f?.id);
+    }
+
     const prevFacLength = dbData.facturas.length;
+    asegurarIdsClientes(clientesEntrantes); // por si llega algún cliente sin id (navegador con versión antigua)
     dbData.clientes = clientesEntrantes;
 
     // ─── HASH CHAINING (Fase 1 — Normativa SIF, Ley 11/2021 / RD 1007/2023) ──
@@ -409,8 +571,8 @@ app.post('/api/datos', requireAuth, (req, res) => {
     // Emitir mensaje por WebSockets a todos los clientes que la base de datos cambió
     io.emit('datosActualizados');
 
-    // Devolver facturas con hashes ya asignados para que el frontend los tenga de inmediato
-    res.json({ success: true, version: datosVersion, facturas: dbData.facturas });
+    // Devolver facturas con hashes ya asignados (y clientes con su id) para que el frontend los tenga de inmediato
+    res.json({ success: true, version: datosVersion, facturas: dbData.facturas, clientes: dbData.clientes });
 });
 
 // --- ENDPOINTS DE PRESUPUESTOS ---
@@ -434,6 +596,40 @@ app.post('/api/presupuestos', requireAuth, (req, res) => {
 });
 
 // --- SISTEMA DE COPIAS DE SEGURIDAD ---
+
+// Devuelve la ruta del backup SOLO si `nombre` es un nombre de fichero simple dentro
+// de copias_seguridad (sin "..", barras ni rutas). Si no, null. Evita que con un
+// nombre como "..%2Fservidor.js" se pueda leer, borrar o "restaurar" cualquier fichero.
+function rutaBackupSegura(nombre) {
+    if (typeof nombre !== 'string' || nombre.startsWith('.')) return null;
+    if (!/^[\w.-]+\.json$/.test(nombre)) return null;
+    const ruta = path.resolve(backupDir, nombre);
+    if (path.dirname(ruta) !== path.resolve(backupDir)) return null;
+    return ruta;
+}
+
+// Aplica en memoria los datos de una copia de seguridad y los persiste.
+// Usuarios: solo un superadmin puede traerlos de la copia (si no, un admin podría
+// colar una cuenta superadmin con contraseña conocida). Eventos: nunca se sustituyen,
+// el registro de actividad no debe "retroceder".
+function aplicarCopia(datos, req) {
+    const esSuperadmin = usuarioDe(req)?.rol === 'superadmin';
+    dbData.clientes = datos.clientes;
+    dbData.facturas = datos.facturas;
+    dbData.presupuestos = Array.isArray(datos.presupuestos) ? datos.presupuestos : [];
+    if (esSuperadmin && Array.isArray(datos.usuarios) && datos.usuarios.length > 0) {
+        dbData.usuarios = datos.usuarios;
+    }
+    dbData.logistica = datos.logistica || { envios: [], palets: [], colaboradoras: [] };
+    asegurarIdsClientes(dbData.clientes);
+    migrarReferenciasClienteLogistica(dbData.logistica, dbData.clientes);
+    guardarDB();
+    datosVersion = Date.now(); // Los clientes deben resincronizar tras la restauración
+}
+
+function esCopiaValida(datos) {
+    return datos && typeof datos === 'object' && Array.isArray(datos.clientes) && Array.isArray(datos.facturas);
+}
 
 app.post('/api/backup/crear', requireAuth, requireAdmin, (req, res) => {
     try {
@@ -485,33 +681,26 @@ app.get('/api/backup/listar', requireAuth, requireAdmin, (req, res) => {
 app.post('/api/backup/restaurar', requireAuth, requireAdmin, (req, res) => {
     try {
         const { nombre } = req.body;
-        const backupFile = path.join(backupDir, nombre);
-        
+        const backupFile = rutaBackupSegura(nombre);
+        if (!backupFile) {
+            return res.status(400).json({ success: false, error: 'Nombre de copia no válido' });
+        }
         if (!fs.existsSync(backupFile)) {
             return res.status(404).json({ success: false, error: 'Backup no encontrado' });
         }
-        
-        const dataActual = fs.readFileSync(dataFile);
+
+        let bkData;
+        try { bkData = JSON.parse(fs.readFileSync(backupFile, 'utf8')); } catch (e) { bkData = null; }
+        if (!esCopiaValida(bkData)) {
+            return res.status(400).json({ success: false, error: 'El fichero no es una copia de seguridad válida (faltan clientes o facturas).' });
+        }
+
+        // Copia del estado actual antes de restaurar (desde memoria: siempre es el estado real)
         const fechaSeguridad = new Date().toISOString().replace(/[:.]/g, '-');
-        fs.writeFileSync(path.join(backupDir, `backup_pre-restauracion_${fechaSeguridad}.json`), dataActual);
-        
-        const backupDataHTML = fs.readFileSync(backupFile);
-        let bkData = JSON.parse(backupDataHTML);
-        const actualParsed = JSON.parse(dataActual);
-        
-        // Conservar usuarios y eventos del actual
-        if (!bkData.usuarios) bkData.usuarios = actualParsed.usuarios;
-        if (!bkData.eventos) bkData.eventos = actualParsed.eventos;
+        fs.writeFileSync(path.join(backupDir, `backup_pre-restauracion_${fechaSeguridad}.json`), JSON.stringify(dbData, null, 2));
 
         // Cargar en memoria y persistir (SQLite + espejo JSON) para que el cambio surta efecto sin reiniciar
-        dbData.clientes = bkData.clientes || [];
-        dbData.facturas = bkData.facturas || [];
-        dbData.presupuestos = bkData.presupuestos || [];
-        dbData.usuarios = bkData.usuarios || [];
-        dbData.eventos = bkData.eventos || [];
-        dbData.logistica = bkData.logistica || { envios: [], palets: [], colaboradoras: [] };
-        guardarDB();
-        datosVersion = Date.now(); // Los clientes deben resincronizar tras la restauración
+        aplicarCopia(bkData, req);
 
         console.log(`[Restauración] Datos restaurados desde: ${nombre}`);
         registrarEvento(req.usuarioLogueado, 'BACKUP_RESTORE', `Datos restaurados desde ${nombre}`);
@@ -526,32 +715,21 @@ app.post('/api/backup/restaurar', requireAuth, requireAdmin, (req, res) => {
 app.post('/api/backup/subir', requireAuth, requireAdmin, (req, res) => {
     try {
         const datosSubidos = req.body;
-        if (!datosSubidos.clientes || !datosSubidos.facturas) {
+        if (!esCopiaValida(datosSubidos)) {
             return res.status(400).json({ success: false, error: 'Formato de archivo inválido' });
         }
-        
+
         const ahora = new Date();
         const fecha = ahora.toISOString().replace(/[:.]/g, '-');
-        
+
         const backupFile = path.join(backupDir, `backup_externo_${fecha}.json`);
         fs.writeFileSync(backupFile, JSON.stringify(datosSubidos, null, 2));
-        
-        const dataActual = fs.readFileSync(dataFile);
-        fs.writeFileSync(path.join(backupDir, `backup_pre-restauracion_${fecha}.json`), dataActual);
-        
-        const actualParsed = JSON.parse(dataActual);
-        if (!datosSubidos.usuarios) datosSubidos.usuarios = actualParsed.usuarios;
-        if (!datosSubidos.eventos) datosSubidos.eventos = actualParsed.eventos;
+
+        // Copia del estado actual antes de restaurar (desde memoria: siempre es el estado real)
+        fs.writeFileSync(path.join(backupDir, `backup_pre-restauracion_${fecha}.json`), JSON.stringify(dbData, null, 2));
 
         // Cargar en memoria y persistir (SQLite + espejo JSON) para que surta efecto sin reiniciar
-        dbData.clientes = datosSubidos.clientes || [];
-        dbData.facturas = datosSubidos.facturas || [];
-        dbData.presupuestos = datosSubidos.presupuestos || [];
-        dbData.usuarios = datosSubidos.usuarios || [];
-        dbData.eventos = datosSubidos.eventos || [];
-        dbData.logistica = datosSubidos.logistica || { envios: [], palets: [], colaboradoras: [] };
-        guardarDB();
-        datosVersion = Date.now(); // Los clientes deben resincronizar tras la restauración
+        aplicarCopia(datosSubidos, req);
 
         console.log(`[Restauración] Datos cargados desde archivo externo`);
         registrarEvento(req.usuarioLogueado, 'BACKUP_UPLOAD', `Restaurado de archivo externo`);
@@ -564,7 +742,10 @@ app.post('/api/backup/subir', requireAuth, requireAdmin, (req, res) => {
 });
 
 app.get('/api/backup/descargar/:nombre', requireAuth, requireAdmin, (req, res) => {
-    const backupFile = path.join(backupDir, req.params.nombre);
+    const backupFile = rutaBackupSegura(req.params.nombre);
+    if (!backupFile) {
+        return res.status(400).json({ error: 'Nombre de copia no válido' });
+    }
     if (!fs.existsSync(backupFile)) {
         return res.status(404).json({ error: 'Archivo no encontrado' });
     }
@@ -574,7 +755,10 @@ app.get('/api/backup/descargar/:nombre', requireAuth, requireAdmin, (req, res) =
 
 app.delete('/api/backup/eliminar/:nombre', requireAuth, requireAdmin, (req, res) => {
     try {
-        const backupFile = path.join(backupDir, req.params.nombre);
+        const backupFile = rutaBackupSegura(req.params.nombre);
+        if (!backupFile) {
+            return res.status(400).json({ success: false, error: 'Nombre de copia no válido' });
+        }
         if (fs.existsSync(backupFile)) {
             fs.unlinkSync(backupFile);
             registrarEvento(req.usuarioLogueado, 'BACKUP_DELETE', `Copia borrada: ${req.params.nombre}`);
@@ -634,6 +818,8 @@ app.post('/api/logistica/datos', requireAuth, (req, res) => {
         dbData.logistica.envios = envios;
         dbData.logistica.palets = palets;
         dbData.logistica.colaboradoras = colaboradoras;
+        // Un navegador con la versión anterior aún puede mandar 'fac-<índice>': traducirlo al id real
+        migrarReferenciasClienteLogistica(dbData.logistica, dbData.clientes);
         guardarDB();
         io.emit('logisticaActualizada');
         res.json({ success: true });

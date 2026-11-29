@@ -1335,7 +1335,7 @@
                                 <label class="usr-label">Contraseña inicial</label>
                                 <div class="usr-input-wrap">
                                     <i class="fa-solid fa-lock usr-input-ico"></i>
-                                    <input type="password" id="new-usr-pass" placeholder="Mínimo 4 caracteres" required>
+                                    <input type="password" id="new-usr-pass" placeholder="Mín. 10: mayúscula, minúscula, número y símbolo" autocomplete="new-password" required>
                                 </div>
                             </div>
                             <div class="usr-field">
@@ -1355,7 +1355,7 @@
                                         <span class="usr-role-desc">+Logística</span>
                                         <div class="usr-role-check"><i class="fa-solid fa-check"></i></div>
                                     </label>
-                                    <label class="usr-role-card">
+                                    <label class="usr-role-card" id="usr-role-card-super">
                                         <input type="radio" name="new-usr-rol" value="superadmin">
                                         <div class="usr-role-ico usr-role-ico--super"><i class="fa-solid fa-crown"></i></div>
                                         <span class="usr-role-name">Super</span>

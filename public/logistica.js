@@ -69,7 +69,8 @@ async function guardarDatos() {
 function sincronizarClientes() {
   if (window.appClientes && window.appClientes.length > 0) {
     clients = window.appClientes.map((c, i) => ({
-      id:      'fac-' + i,
+      // Id estable del cliente (el servidor lo asigna); 'fac-<índice>' solo como último recurso
+      id:      c.id || ('fac-' + i),
       name:    c.nombre   || c.name    || '',
       tax_id:  c.nif      || c.tax_id  || '',
       email:   c.email    || '',
@@ -812,10 +813,15 @@ function clearClientSelection() {
   filterClientSearch();
 }
 
-function saveInlineClient() {
+// Muestra el error de un guardado de cliente fallido
+function avisoClienteNoGuardado(error) {
+  Swal.fire('No se ha guardado el cliente', (error || 'Error desconocido.') + ' Puedes volver a intentarlo.', 'error');
+}
+
+async function saveInlineClient() {
   const name = document.getElementById('sh-new-cl-name').value.trim();
   if (!name) { alert('El nombre es obligatorio.'); return; }
-  
+
   const newData = {
     nombre: name,
     email: document.getElementById('sh-new-cl-email').value.trim(),
@@ -823,17 +829,15 @@ function saveInlineClient() {
     nif:   document.getElementById('sh-new-cl-tax').value.trim(),
     dir:   document.getElementById('sh-new-cl-address').value.trim()
   };
-  
-  if(!window.appClientes) window.appClientes = [];
-  window.appClientes.push(newData);
-  const newId = 'fac-' + (window.appClientes.length - 1);
-  
-  if (typeof window.guardarGlobal === 'function') window.guardarGlobal();
+
+  // Se guarda con el mismo mecanismo seguro que facturación (id estable + reintento)
+  const r = await window.crearClienteApp(newData);
+  if (!r.ok) { avisoClienteNoGuardado(r.error); return; }
   sincronizarClientes();
   updateBadges();
-  
+
   ['sh-new-cl-name','sh-new-cl-email','sh-new-cl-phone','sh-new-cl-tax','sh-new-cl-address'].forEach(id => document.getElementById(id).value = '');
-  selectClient(newId);
+  selectClient(r.cliente.id);
   showScanToast('Cliente creado y seleccionado: ' + name, 'info');
 }
 
@@ -909,11 +913,11 @@ function clearPltClientSelection() {
   setPltClientMode('search');
 }
 
-function saveInlinePltClient() {
+async function saveInlinePltClient() {
   const name = document.getElementById('plt-new-cl-name').value.trim();
   const type = document.getElementById('plt-new-cl-type').value;
   if (!name) { alert('El nombre es obligatorio.'); return; }
-  
+
   const newData = {
     tipo: type,
     nombre: name,
@@ -922,17 +926,14 @@ function saveInlinePltClient() {
     nif:   document.getElementById('plt-new-cl-tax').value.trim(),
     dir:   document.getElementById('plt-new-cl-address').value.trim()
   };
-  
-  if(!window.appClientes) window.appClientes = [];
-  window.appClientes.push(newData);
-  const newId = 'fac-' + (window.appClientes.length - 1);
-  
-  if (typeof window.guardarGlobal === 'function') window.guardarGlobal();
+
+  const r = await window.crearClienteApp(newData);
+  if (!r.ok) { avisoClienteNoGuardado(r.error); return; }
   sincronizarClientes();
   updateBadges();
-  
+
   ['plt-new-cl-name','plt-new-cl-email','plt-new-cl-phone','plt-new-cl-tax','plt-new-cl-address'].forEach(id => document.getElementById(id).value = '');
-  selectPltClient(newId);
+  selectPltClient(r.cliente.id);
   showScanToast('Responsable creado: ' + name, 'info');
 }
 
@@ -1246,31 +1247,16 @@ function openClientModal(id=null) {
   document.getElementById('modal-client').classList.remove('hidden');
 }
 function editClient(id){openClientModal(id);}
-function deleteClient(id) {
-  Swal.fire({
-    title: '¿Eliminar cliente?',
-    text: 'Esta acción no se puede deshacer.',
-    icon: 'warning',
-    showCancelButton: true,
-    confirmButtonColor: '#ef4444',
-    cancelButtonColor: '#64748b',
-    confirmButtonText: 'Sí, eliminar',
-    cancelButtonText: 'Cancelar'
-  }).then((result) => {
-    if (result.isConfirmed) {
-      const idx = parseInt(id.replace('fac-', ''), 10);
-      if (!isNaN(idx) && window.appClientes) {
-        window.appClientes.splice(idx, 1);
-        if(typeof window.guardarGlobal === 'function') window.guardarGlobal();
-        sincronizarClientes();
-      }
-      updateBadges();
-      showScanToast('Cliente eliminado', 'ok');
-    }
-  });
+// Borrado compartido con facturación: comprueba envíos/palets/facturas, confirma y guarda
+async function deleteClient(id) {
+  const borrado = await window.borrarClientePorId(id);
+  if (!borrado) return;
+  sincronizarClientes();
+  updateBadges();
+  showScanToast('Cliente eliminado', 'ok');
 }
 
-function saveClient() {
+async function saveClient() {
   const name=document.getElementById('cl-name').value.trim();
   const email=document.getElementById('cl-email').value.trim();
   if(!name||!email){alert('Nombre y email son obligatorios.');return;}
@@ -1283,18 +1269,10 @@ function saveClient() {
     nif: document.getElementById('cl-tax').value
   };
 
-  if(!window.appClientes) window.appClientes = [];
-  
-  if(editClientId) {
-    const idx = parseInt(editClientId.replace('fac-', ''), 10);
-    if (!isNaN(idx) && window.appClientes[idx]) {
-       window.appClientes[idx] = { ...window.appClientes[idx], ...data };
-    }
-  } else {
-    window.appClientes.push(data);
-  }
-  
-  if(typeof window.guardarGlobal === 'function') window.guardarGlobal();
+  const r = editClientId
+    ? await window.actualizarClienteApp(editClientId, data)
+    : await window.crearClienteApp(data);
+  if (!r.ok) { avisoClienteNoGuardado(r.error); return; }
   sincronizarClientes();
   
   closeModal('modal-client'); updateBadges();
