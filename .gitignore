@@ -27,3 +27,10 @@ skills-lock.json
 # Logs
 *.log
 npm-debug.log*
+
+# Configuración local del entorno (solo existe en la carpeta de DESARROLLO;
+# producción no la tiene y usa los valores por defecto)
+entorno.json
+
+# Ficheros temporales de Word
+docs/~$*

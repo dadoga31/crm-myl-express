@@ -1,4 +1,26 @@
 // ══════════════════════════════════════════════════════════════
+//  AVISO DE ENTORNO — en cualquier entorno que no sea producción
+//  se muestra una franja fija y el título lleva el prefijo [DESARROLLO]
+// ══════════════════════════════════════════════════════════════
+(function mostrarAvisoEntorno() {
+    fetch('/api/entorno')
+        .then(r => (r.ok ? r.json() : null))
+        .then(info => {
+            if (!info || !info.entorno || info.entorno === 'produccion') return;
+            const nombre = String(info.entorno).toUpperCase();
+            document.title = `[${nombre}] ${document.title}`;
+            const franja = document.createElement('div');
+            franja.id = 'aviso-entorno';
+            franja.textContent = `ENTORNO DE ${nombre} · Los cambios hechos aquí NO afectan a producción`;
+            franja.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:2147483647;' +
+                'background:#f59e0b;color:#1f2937;font:700 12px/26px system-ui,sans-serif;' +
+                'text-align:center;letter-spacing:.05em;pointer-events:none;box-shadow:0 -2px 8px rgba(0,0,0,.15)';
+            document.body.appendChild(franja);
+        })
+        .catch(() => { /* sin aviso si el servidor no responde */ });
+})();
+
+// ══════════════════════════════════════════════════════════════
 //  MOTION SYSTEM — Toasts · Ripple · Count-up · Stagger
 // ══════════════════════════════════════════════════════════════
 
@@ -2324,6 +2346,10 @@ function getTipoBackup(nombre) {
     if (nombre.includes('_auto_')) return { label: 'Automático', color: 'blue', icon: 'fa-robot' };
     if (nombre.includes('_inicio_')) return { label: 'Arranque', color: 'emerald', icon: 'fa-power-off' };
     if (nombre.includes('_pre-restauracion_')) return { label: 'Pre-Restauración', color: 'amber', icon: 'fa-shield' };
+    if (nombre.includes('_pre-deploy_')) return { label: 'Pre-Despliegue', color: 'cyan', icon: 'fa-rocket' };
+    if (nombre.includes('_pre-migracion')) return { label: 'Pre-Migración', color: 'amber', icon: 'fa-shield' };
+    if (nombre.includes('_emergencia_')) return { label: 'Emergencia', color: 'red', icon: 'fa-triangle-exclamation' };
+    if (nombre.includes('_externo_')) return { label: 'Externa', color: 'slate', icon: 'fa-upload' };
     return { label: 'Otro', color: 'slate', icon: 'fa-file' };
 }
 

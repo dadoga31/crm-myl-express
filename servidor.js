@@ -7,13 +7,45 @@ const http = require('http');
 const { Server } = require('socket.io');
 const { abrirEImportar } = require('./db_sqlite');
 
+// ─── ENTORNO (producción / desarrollo) ───────────────────────────────────────
+// Producción NO lleva configuración: puerto 3000, accesible desde toda la red.
+// La carpeta de desarrollo tiene un `entorno.json` (no se sube a git; ver
+// entorno.ejemplo.json) que cambia el puerto, limita el acceso a este PC y
+// muestra un aviso en la interfaz. Las variables PORT, HOST y MYL_ENTORNO
+// tienen prioridad sobre el fichero (útil para pruebas).
+function leerEntorno() {
+    let cfg = {};
+    const fichero = path.join(__dirname, 'entorno.json');
+    if (fs.existsSync(fichero)) {
+        try {
+            cfg = JSON.parse(fs.readFileSync(fichero, 'utf8'));
+        } catch (e) {
+            // Mejor no arrancar que arrancar con una configuración que no es la esperada
+            console.error(`[Entorno] entorno.json no es un JSON válido: ${e.message}`);
+            process.exit(1);
+        }
+    }
+    return {
+        nombre: String(process.env.MYL_ENTORNO || cfg.entorno || 'produccion').toLowerCase(),
+        puerto: Number(process.env.PORT) || Number(cfg.puerto) || 3000,
+        host:   process.env.HOST || cfg.host || '0.0.0.0',
+    };
+}
+const ENTORNO = leerEntorno();
+const PORT = ENTORNO.puerto;
+
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
-const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '50mb' }));
-app.use(express.static('public', { etag: false, maxAge: 0, setHeaders: (res) => { res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate'); } })); // Sirve la interfaz gráfica sin caché
+app.use(express.static(path.join(__dirname, 'public'), { etag: false, maxAge: 0, setHeaders: (res) => { res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate'); } })); // Sirve la interfaz gráfica sin caché
+
+// Entorno actual (público: solo dice si es producción o desarrollo, para que la
+// interfaz muestre el aviso y nadie confunda una instancia con la otra)
+app.get('/api/entorno', (req, res) => {
+    res.json({ entorno: ENTORNO.nombre });
+});
 
 // Rutas de almacenamiento
 const dataFile = path.join(__dirname, 'base_de_datos.json'); // Espejo JSON (red de seguridad + compatibilidad backups)
@@ -840,11 +872,15 @@ function getLocalIP() {
     return '127.0.0.1';
 }
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, ENTORNO.host, () => {
     const localIP = getLocalIP();
-    console.log(`🚀 MYL Express Facturación iniciado automáticamente en puerto ${PORT}.`);
+    console.log(`🚀 MYL Express Facturación iniciado automáticamente en puerto ${PORT}. Entorno: ${ENTORNO.nombre.toUpperCase()}`);
     console.log(`📡 URL Local: http://localhost:${PORT}`);
-    console.log(`📡 URL Remota: http://${localIP}:${PORT}`);
+    if (ENTORNO.host === '0.0.0.0') {
+        console.log(`📡 URL Remota: http://${localIP}:${PORT}`);
+    } else {
+        console.log(`🔒 Solo accesible desde este equipo (${ENTORNO.host}).`);
+    }
 });
 
 
