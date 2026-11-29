@@ -19,7 +19,7 @@
 - Los datos reales (`datos.sqlite*`, `base_de_datos.json`, `copias_seguridad/`) nunca van a git.
 - Las facturas emitidas son inmutables (normativa VeriFactu). No crees facturas de prueba
   con datos de producción.
-- Documentación, lista de hallazgos (numerados del 1 al 27) y hoja de ruta:
+- Documentación, lista de hallazgos (numerados del 1 al 30) y hoja de ruta:
   `docs/MYL_Facturacion_Documentacion.docx`. Se regenera con `docs/generar-documentacion.js`.
 - Idioma: español en todo. El proyecto, la interfaz y también la comunicación con el usuario
   (respuestas, avisos de progreso entre pasos y resúmenes) van en español, nunca en inglés.

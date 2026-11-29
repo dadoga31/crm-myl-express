@@ -36,7 +36,23 @@ const PORT = ENTORNO.puerto;
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: '*' } });
+// Socket.IO: solo desde la propia aplicación (sin CORS abierto) y solo con sesión
+// iniciada. Antes cualquiera en la red podía conectarse y escuchar los avisos.
+const io = new Server(server);
+io.use((socket, next) => {
+    const token = socket.handshake.auth && socket.handshake.auth.token;
+    if (sesionDeToken(token)) return next();
+    next(new Error('No autorizado'));
+});
+
+// Cabeceras de seguridad básicas (sin CSP: la interfaz usa scripts en línea)
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');  // no adivinar el tipo de los ficheros
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');      // no permitir incrustar la app en otras webs
+    res.setHeader('Referrer-Policy', 'same-origin');
+    next();
+});
 
 app.use(express.json({ limit: '50mb' }));
 app.use(express.static(path.join(__dirname, 'public'), { etag: false, maxAge: 0, setHeaders: (res) => { res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate'); } })); // Sirve la interfaz gráfica sin caché
@@ -164,18 +180,81 @@ function guardarDB() {
 // Asegurar que el estado inicial queda persistido (p. ej. usuarios por defecto recién creados)
 guardarDB();
 
-// Memory Tokens
-// token -> { username, expiresAt }
-// Los tokens expiran a los 12h en el servidor (defensa en profundidad).
-// El cliente los invalida antes via /api/logout al cerrar sesión o por inactividad.
+// ─── SESIONES ────────────────────────────────────────────────────────────────
+// Cada sesión es un token aleatorio que el navegador manda en cada petición.
+// El servidor NO guarda el token: guarda su huella SHA-256, en memoria y en
+// sesiones.json (fuera de git), para que las sesiones sobrevivan a un reinicio o
+// a un despliegue sin que nadie tenga que volver a entrar. Si alguien leyera ese
+// fichero, las huellas no le servirían para entrar.
+// Caducan a las 12 h en el servidor; el navegador cierra antes por inactividad.
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 horas
-const activeTokens = new Map();
+const sesionesFile = path.join(__dirname, 'sesiones.json');
+const activeTokens = new Map(); // huella del token -> { username, expiresAt }
+
+function huellaToken(token) {
+    return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+
+function guardarSesiones() {
+    try {
+        const lista = [...activeTokens].map(([h, s]) => ({ h, username: s.username, expiresAt: s.expiresAt }));
+        const tmp = sesionesFile + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify(lista));
+        fs.renameSync(tmp, sesionesFile);
+    } catch (e) {
+        console.error('[Sesiones] No se pudieron guardar:', e.message);
+    }
+}
+
+// Recuperar las sesiones vigentes de usuarios que siguen existiendo
+(function cargarSesiones() {
+    try {
+        if (!fs.existsSync(sesionesFile)) return;
+        const ahora = Date.now();
+        for (const s of JSON.parse(fs.readFileSync(sesionesFile, 'utf8'))) {
+            if (s && s.h && s.expiresAt > ahora && dbData.usuarios.some(u => u.username === s.username)) {
+                activeTokens.set(s.h, { username: s.username, expiresAt: s.expiresAt });
+            }
+        }
+        if (activeTokens.size) console.log(`[Sesiones] ${activeTokens.size} sesión(es) recuperada(s) tras el arranque.`);
+    } catch (e) {
+        console.error('[Sesiones] sesiones.json no se pudo leer; se empieza sin sesiones:', e.message);
+    }
+})();
+
+function crearSesion(username) {
+    const token = crypto.randomBytes(32).toString('hex');
+    activeTokens.set(huellaToken(token), { username, expiresAt: Date.now() + SESSION_TTL_MS });
+    guardarSesiones();
+    return token;
+}
+
+function cerrarSesion(token) {
+    if (activeTokens.delete(huellaToken(token))) guardarSesiones();
+}
+
+// Devuelve la sesión vigente de un token (o null), borrando las caducadas o huérfanas
+function sesionDeToken(token) {
+    if (!token) return null;
+    const h = huellaToken(token);
+    const s = activeTokens.get(h);
+    if (!s) return null;
+    if (Date.now() > s.expiresAt || !dbData.usuarios.some(u => u.username === s.username)) {
+        activeTokens.delete(h);
+        guardarSesiones();
+        return null;
+    }
+    return s;
+}
 
 // Cierra todas las sesiones abiertas de un usuario (al borrarlo o cambiarle la contraseña)
 function revocarSesiones(username, exceptoToken = null) {
-    for (const [tkn, data] of activeTokens) {
-        if (data.username === username && tkn !== exceptoToken) activeTokens.delete(tkn);
+    const excepto = exceptoToken ? huellaToken(exceptoToken) : null;
+    let cambios = false;
+    for (const [h, data] of activeTokens) {
+        if (data.username === username && h !== excepto) { activeTokens.delete(h); cambios = true; }
     }
+    if (cambios) guardarSesiones();
 }
 
 // ─── LÍMITE DE INTENTOS DE LOGIN ─────────────────────────────────────────────
@@ -191,9 +270,11 @@ function claveLogin(req, username) {
 // Limpieza periódica de tokens expirados y contadores de login antiguos (cada 30 min)
 setInterval(() => {
     const now = Date.now();
-    for (const [tkn, data] of activeTokens) {
-        if (now > data.expiresAt) activeTokens.delete(tkn);
+    let caducadas = 0;
+    for (const [h, data] of activeTokens) {
+        if (now > data.expiresAt) { activeTokens.delete(h); caducadas++; }
     }
+    if (caducadas) guardarSesiones();
     for (const [clave, info] of intentosLogin) {
         if (now > info.bloqueadoHasta && now - info.ultimo > LOGIN_BLOQUEO_MS) intentosLogin.delete(clave);
     }
@@ -245,26 +326,25 @@ function verifyPassword(plain, stored) {
     }
 }
 
-// Middleware Autenticación
-function requireAuth(req, res, next) {
-    const authHeader = req.headers.authorization;
-    let token = null;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-        token = authHeader.split(' ')[1];
-    } else if (req.query.token) {
-        token = req.query.token;
-    }
+// Mientras un usuario tenga pendiente cambiar su contraseña (primer acceso o
+// contraseña restablecida por un admin), el servidor solo le deja hacer esto:
+const PERMITIDO_SIN_CAMBIAR_PASSWORD = new Set(['GET /api/sesion', 'PUT /api/perfil', 'POST /api/logout']);
 
-    if (!token || !activeTokens.has(token)) {
-        return res.status(401).json({ success: false, error: 'No autorizado. Inicie sesión.' });
-    }
-    const session = activeTokens.get(token);
-    if (Date.now() > session.expiresAt) {
-        activeTokens.delete(token);
-        return res.status(401).json({ success: false, error: 'Sesión expirada. Inicie sesión de nuevo.' });
+// Middleware Autenticación. El token solo se acepta en la cabecera Authorization
+// (nunca en la URL, donde quedaría en el historial del navegador y en registros).
+function requireAuth(req, res, next) {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const session = sesionDeToken(token);
+    if (!session) {
+        return res.status(401).json({ success: false, error: 'No autorizado o sesión caducada. Inicie sesión.' });
     }
     req.usuarioLogueado = session.username;
     req.token = token;
+    const user = usuarioDe(req);
+    if (user && user.must_change_password === true && !PERMITIDO_SIN_CAMBIAR_PASSWORD.has(`${req.method} ${req.path}`)) {
+        return res.status(403).json({ success: false, mustChangePassword: true, error: 'Debes cambiar tu contraseña antes de continuar.' });
+    }
     next();
 }
 
@@ -287,7 +367,7 @@ function requireAdmin(req, res, next) {
 function requireSuperAdmin(req, res, next) {
     const user = dbData.usuarios.find(u => u.username === req.usuarioLogueado);
     if (!user || user.rol !== 'superadmin') {
-        return res.status(403).json({ success: false, error: 'Acceso denegado. El módulo de Logística requiere acceso de SuperAdmin.' });
+        return res.status(403).json({ success: false, error: 'Acceso denegado. Se requiere nivel de Superadmin.' });
     }
     next();
 }
@@ -327,8 +407,7 @@ app.post('/api/login', (req, res) => {
             guardarDB();
             console.log(`[Seguridad] Contraseña de "${user.username}" migrada a hash scrypt.`);
         }
-        const token = crypto.randomBytes(16).toString('hex');
-        activeTokens.set(token, { username: user.username, expiresAt: Date.now() + SESSION_TTL_MS });
+        const token = crearSesion(user.username);
         registrarEvento(user.username, 'LOGIN', 'Inicio de sesión exitoso');
         res.json({
             success: true, token, rol: user.rol, username: user.username,
@@ -352,13 +431,19 @@ app.post('/api/login', (req, res) => {
 });
 
 app.post('/api/logout', requireAuth, (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-        const tkn = authHeader.split(' ')[1];
-        activeTokens.delete(tkn);
-    }
+    cerrarSesion(req.token);
     registrarEvento(req.usuarioLogueado, 'LOGOUT', 'Sesión terminada voluntariamente');
     res.json({ success: true });
+});
+
+// Datos de la sesión actual: el navegador los usa al recargar la página, en vez de
+// fiarse del rol guardado en localStorage (que cualquiera puede cambiar).
+app.get('/api/sesion', requireAuth, (req, res) => {
+    const u = usuarioDe(req);
+    res.json({
+        success: true, username: u.username, rol: u.rol, foto: u.foto || null,
+        mustChangePassword: u.must_change_password === true
+    });
 });
 
 app.put('/api/perfil', requireAuth, (req, res) => {

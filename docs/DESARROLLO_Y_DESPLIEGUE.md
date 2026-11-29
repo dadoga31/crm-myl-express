@@ -24,7 +24,7 @@ sube a git, así que nunca llega a producción. Si faltara, se crea copiando `en
    `COPIAR_DATOS_PRODUCCION.bat`. Copia los datos de producción (solo los lee) y, al
    arrancar, desarrollo los importa. Así se prueba con datos reales sin riesgo.
 2. **Arrancar.** `INICIAR_DESARROLLO.bat` y abre http://localhost:3001.
-   - Al guardar cambios en el servidor (`servidor.js`, `db_sqlite.js`…) se reinicia solo, y hay que volver a iniciar sesión.
+   - Al guardar cambios en el servidor (`servidor.js`, `db_sqlite.js`…) se reinicia solo; la sesión se conserva.
    - Los cambios en `public/` solo necesitan recargar el navegador (F5).
 3. **Trabajar en una rama.**
    ```
@@ -59,7 +59,9 @@ En la carpeta de **producción**, doble clic en `deploy.bat` (pide permisos de a
 Para ver qué se desplegaría sin tocar nada, abre una consola en la carpeta de producción y ejecuta
 `deploy.bat simular`.
 
-Después de desplegar, los usuarios tienen que recargar el navegador e iniciar sesión otra vez.
+Después de desplegar, los usuarios tienen que recargar el navegador (F5) para cargar la versión nueva.
+Las sesiones se conservan entre reinicios. La única excepción es el primer despliegue de esta
+versión: la anterior guardaba las sesiones solo en memoria y todos tendrán que volver a entrar.
 
 ## Primera vez: transición
 

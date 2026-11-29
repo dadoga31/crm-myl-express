@@ -34,3 +34,7 @@ entorno.json
 
 # Ficheros temporales de Word
 docs/~$*
+
+# Sesiones abiertas (huellas de los tokens; se regeneran solas)
+sesiones.json
+sesiones.json.tmp

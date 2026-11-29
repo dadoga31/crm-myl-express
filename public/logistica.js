@@ -324,8 +324,8 @@ function renderUsers() {
         <div style="display:flex;align-items:center;gap:10px">
           <div style="width:32px;height:32px;border-radius:50%;background:${color};display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#fff;flex-shrink:0">${userInitials(u)}</div>
           <div>
-            <div style="font-size:13px;font-weight:600;color:var(--text);font-family:var(--mono)">@${u.username}</div>
-            ${u.email ? `<div style="font-size:11px;color:var(--text3)">${u.email}</div>` : ''}
+            <div style="font-size:13px;font-weight:600;color:var(--text);font-family:var(--mono)">@${escaparHTML(u.username)}</div>
+            ${u.email ? `<div style="font-size:11px;color:var(--text3)">${escaparHTML(u.email)}</div>` : ''}
           </div>
         </div>
       </td>
@@ -678,13 +678,13 @@ function renderShipTable() {
     const cl = clients.find(c=>c.id===s.client_id);
     const pt = partners.find(p=>p.id===s.partner_id);
     return `<tr>
-      <td class="td-mono" style="${ell}" title="${s.tracking}">${s.tracking}</td>
-      <td style="${ell}" title="${cl?.name||''}"><div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${cl?.name?.split(' ').slice(0,2).join(' ')||'—'}</div></td>
-      <td style="${ell}" title="${s.origin}"><span style="font-size:12px;color:var(--text2)">${s.origin}</span></td>
-      <td style="${ell}" title="${s.dest}"><span style="font-size:12px;color:var(--text2)">${s.dest}</span></td>
+      <td class="td-mono" style="${ell}" title="${escaparHTML(s.tracking)}">${escaparHTML(s.tracking)}</td>
+      <td style="${ell}" title="${escaparHTML(cl?.name||'')}"><div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escaparHTML(cl?.name?.split(' ').slice(0,2).join(' ')||'—')}</div></td>
+      <td style="${ell}" title="${escaparHTML(s.origin)}"><span style="font-size:12px;color:var(--text2)">${escaparHTML(s.origin)}</span></td>
+      <td style="${ell}" title="${escaparHTML(s.dest)}"><span style="font-size:12px;color:var(--text2)">${escaparHTML(s.dest)}</span></td>
       <td style="text-align:center;font-size:12px;color:var(--text2)">${s.weight}kg</td>
       <td style="text-align:center;font-size:12px;color:var(--text2)">${s.units||1}</td>
-      <td style="${ell}" title="${pt?.company_name||''}"><span style="font-size:12px;color:var(--text2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${pt?.company_name?.split(' ')[0]||'—'}</span></td>
+      <td style="${ell}" title="${escaparHTML(pt?.company_name||'')}"><span style="font-size:12px;color:var(--text2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escaparHTML(pt?.company_name?.split(' ')[0]||'—')}</span></td>
       <td>${statusBtn(s.id, s.status)}</td>
       <td style="text-align:center">
         <div style="display:inline-flex;gap:2px">
@@ -709,7 +709,7 @@ function openNewShipment() {
     const sp = document.getElementById('sh-partner');
     if (sp) {
       sp.innerHTML = '<option value="">Seleccionar subcontrata…</option>' +
-        (partners||[]).filter(p=>p.active).map(p=>`<option value="${p.id}">${p.company_name} — ${p.base_rate?.toFixed(2)} €/kg</option>`).join('');
+        (partners||[]).filter(p=>p.active).map(p=>`<option value="${p.id}">${escaparHTML(p.company_name)} — ${p.base_rate?.toFixed(2)} €/kg</option>`).join('');
     }
     // Reset text fields
     ['sh-dest','sh-weight','sh-dims','sh-contents','sh-dest-phone','sh-dest-address'].forEach(id => {
@@ -777,10 +777,10 @@ function filterClientSearch() {
     <div onclick="selectClient('${c.id}')"
       style="display:flex;align-items:center;gap:10px;padding:9px 12px;cursor:pointer;border-bottom:1px solid var(--border);transition:background .08s"
       onmouseover="this.style.background='var(--bg3)'" onmouseout="this.style.background=''">
-      <div style="width:28px;height:28px;border-radius:5px;background:rgba(124,58,237,.1);display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:var(--accent);font-family:var(--mono);flex-shrink:0">${c.name.slice(0,2).toUpperCase()}</div>
+      <div style="width:28px;height:28px;border-radius:5px;background:rgba(124,58,237,.1);display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:var(--accent);font-family:var(--mono);flex-shrink:0">${escaparHTML(c.name.slice(0,2).toUpperCase())}</div>
       <div style="flex:1;min-width:0">
-        <div style="font-size:13px;font-weight:500;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${c.name}</div>
-        <div style="font-size:11px;color:var(--text3);font-family:var(--mono)">${[c.email,c.phone,c.tax_id].filter(Boolean).join(' · ')}</div>
+        <div style="font-size:13px;font-weight:500;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escaparHTML(c.name)}</div>
+        <div style="font-size:11px;color:var(--text3);font-family:var(--mono)">${escaparHTML([c.email,c.phone,c.tax_id].filter(Boolean).join(' · '))}</div>
       </div>
       <svg viewBox="0 0 16 16" style="width:12px;height:12px;stroke:var(--text3);fill:none;stroke-width:2;flex-shrink:0"><path d="M3 8h10M9 4l4 4-4 4"/></svg>
     </div>`).join('');
@@ -884,10 +884,10 @@ function filterPltClientSearch() {
     <div onclick="selectPltClient('${c.id}')"
       style="display:flex;align-items:center;gap:10px;padding:9px 12px;cursor:pointer;border-bottom:1px solid var(--border);transition:background .08s"
       onmouseover="this.style.background='var(--bg3)'" onmouseout="this.style.background=''">
-      <div style="width:28px;height:28px;border-radius:5px;background:rgba(124,58,237,.1);display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:var(--accent);font-family:var(--mono);flex-shrink:0">${c.name.slice(0,2).toUpperCase()}</div>
+      <div style="width:28px;height:28px;border-radius:5px;background:rgba(124,58,237,.1);display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:var(--accent);font-family:var(--mono);flex-shrink:0">${escaparHTML(c.name.slice(0,2).toUpperCase())}</div>
       <div style="flex:1;min-width:0">
-        <div style="font-size:13px;font-weight:500;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${c.name}</div>
-        <div style="font-size:11px;color:var(--text3);font-family:var(--mono)">${[c.email,c.phone,c.tax_id].filter(Boolean).join(' · ')}</div>
+        <div style="font-size:13px;font-weight:500;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escaparHTML(c.name)}</div>
+        <div style="font-size:11px;color:var(--text3);font-family:var(--mono)">${escaparHTML([c.email,c.phone,c.tax_id].filter(Boolean).join(' · '))}</div>
       </div>
       <svg viewBox="0 0 16 16" style="width:12px;height:12px;stroke:var(--text3);fill:none;stroke-width:2;flex-shrink:0"><path d="M3 8h10M9 4l4 4-4 4"/></svg>
     </div>`).join('');
@@ -1176,7 +1176,7 @@ function renderLabelsView() {
   const sel = document.getElementById('lbl-tracking');
   const prevId = sel?.value;   // preserve any pre-set value from openDocsDirect
   sel.innerHTML = '<option value="">Seleccionar envío…</option>' +
-    shipments.map(s=>`<option value="${s.id}">${s.tracking} — ${clients.find(c=>c.id===s.client_id)?.name?.split(' ')[0]||''}</option>`).join('');
+    shipments.map(s=>`<option value="${s.id}">${escaparHTML(s.tracking)} — ${escaparHTML(clients.find(c=>c.id===s.client_id)?.name?.split(' ')[0]||'')}</option>`).join('');
   if (prevId) sel.value = prevId;
   // Only hide docs if no shipment is pre-selected (manual navigation)
   if (!prevId) {
@@ -1211,14 +1211,14 @@ function renderClients() {
   document.getElementById('cl-count').textContent = q ? `${list.length} de ${clients.length}` : `${clients.length} clientes`;
 
   const td = (val, mono=false, dim=false) =>
-    `<td style="padding:13px 18px;font-size:13px;color:${dim?'var(--text3)':'var(--text2)'};border-bottom:1px solid var(--border);font-family:${mono?'var(--mono)':'var(--font)'};white-space:nowrap;max-width:200px;overflow:hidden;text-overflow:ellipsis">${val||'—'}</td>`;
+    `<td style="padding:13px 18px;font-size:13px;color:${dim?'var(--text3)':'var(--text2)'};border-bottom:1px solid var(--border);font-family:${mono?'var(--mono)':'var(--font)'};white-space:nowrap;max-width:200px;overflow:hidden;text-overflow:ellipsis">${escaparHTML(val||'—')}</td>`;
 
   document.getElementById('client-list').innerHTML = list.length ? list.map(c => `
     <tr style="transition:background .08s" onmouseover="this.style.background='var(--bg3)'" onmouseout="this.style.background=''">
       <td style="padding:13px 18px;border-bottom:1px solid var(--border);white-space:nowrap">
         <div style="display:flex;align-items:center;gap:10px">
-          <div style="width:32px;height:32px;border-radius:8px;background:rgba(124,58,237,.1);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:var(--accent);font-family:var(--mono);flex-shrink:0">${c.name.slice(0,2).toUpperCase()}</div>
-          <span style="font-size:13px;font-weight:500;color:var(--text)">${c.name}</span>
+          <div style="width:32px;height:32px;border-radius:8px;background:rgba(124,58,237,.1);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:var(--accent);font-family:var(--mono);flex-shrink:0">${escaparHTML(c.name.slice(0,2).toUpperCase())}</div>
+          <span style="font-size:13px;font-weight:500;color:var(--text)">${escaparHTML(c.name)}</span>
         </div>
       </td>
       ${td(c.email, true, true)}
@@ -1232,7 +1232,7 @@ function renderClients() {
         </div>
       </td>
     </tr>`).join('') :
-    `<tr><td colspan="6" style="padding:40px;text-align:center;color:var(--text3);font-size:13px">Sin resultados para "${q}"</td></tr>`;
+    `<tr><td colspan="6" style="padding:40px;text-align:center;color:var(--text3);font-size:13px">Sin resultados para "${escaparHTML(q)}"</td></tr>`;
 }
 
 function openClientModal(id=null) {
@@ -1292,7 +1292,7 @@ function renderPartners() {
   document.getElementById('pt-count').textContent = q ? `${list.length} de ${partners.length}` : `${partners.length} colaboradoras`;
 
   const td = (val, mono=false, dim=false) =>
-    `<td style="padding:13px 18px;font-size:13px;color:${dim?'var(--text3)':'var(--text2)'};border-bottom:1px solid var(--border);font-family:${mono?'var(--mono)':'var(--font)'};white-space:nowrap">${val||'—'}</td>`;
+    `<td style="padding:13px 18px;font-size:13px;color:${dim?'var(--text3)':'var(--text2)'};border-bottom:1px solid var(--border);font-family:${mono?'var(--mono)':'var(--font)'};white-space:nowrap">${escaparHTML(val||'—')}</td>`;
 
   const ellP = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:0';
   document.getElementById('partner-list').innerHTML = list.length ? list.map(p => `
@@ -1300,13 +1300,13 @@ function renderPartners() {
       onmouseover="this.style.background='var(--bg3)'" onmouseout="this.style.background=''">
       <td style="padding:11px 12px;border-bottom:1px solid var(--border);${ellP}">
         <div style="display:flex;align-items:center;gap:8px;min-width:0">
-          <div style="width:28px;height:28px;border-radius:7px;background:${p.active?'rgba(124,58,237,.1)':'var(--bg3)'};display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:${p.active?'var(--accent)':'var(--text3)'};font-family:var(--mono);flex-shrink:0">${p.company_name.slice(0,2).toUpperCase()}</div>
-          <span style="font-size:13px;font-weight:500;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${p.company_name}</span>
+          <div style="width:28px;height:28px;border-radius:7px;background:${p.active?'rgba(124,58,237,.1)':'var(--bg3)'};display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:${p.active?'var(--accent)':'var(--text3)'};font-family:var(--mono);flex-shrink:0">${escaparHTML(p.company_name.slice(0,2).toUpperCase())}</div>
+          <span style="font-size:13px;font-weight:500;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escaparHTML(p.company_name)}</span>
         </div>
       </td>
-      <td style="padding:11px 12px;border-bottom:1px solid var(--border);${ellP};font-size:12px;color:var(--text2)" title="${p.contact_email||''}">${p.contact_email||'—'}</td>
-      <td style="padding:11px 12px;border-bottom:1px solid var(--border);font-size:12px;color:var(--text2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${p.phone||'—'}</td>
-      <td style="padding:11px 12px;border-bottom:1px solid var(--border);${ellP};font-size:12px;color:var(--text2)" title="${p.service_zones||''}">${p.service_zones||'—'}</td>
+      <td style="padding:11px 12px;border-bottom:1px solid var(--border);${ellP};font-size:12px;color:var(--text2)" title="${escaparHTML(p.contact_email||'')}">${escaparHTML(p.contact_email||'—')}</td>
+      <td style="padding:11px 12px;border-bottom:1px solid var(--border);font-size:12px;color:var(--text2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escaparHTML(p.phone||'—')}</td>
+      <td style="padding:11px 12px;border-bottom:1px solid var(--border);${ellP};font-size:12px;color:var(--text2)" title="${escaparHTML(p.service_zones||'')}">${escaparHTML(p.service_zones||'—')}</td>
       <td style="padding:11px 12px;border-bottom:1px solid var(--border)">
         <span style="font-size:13px;font-weight:600;color:var(--text);font-family:var(--mono)">${p.base_rate?.toFixed(2)}</span>
         <span style="font-size:11px;color:var(--text3)">€/kg</span>
@@ -1327,7 +1327,7 @@ function renderPartners() {
         </div>
       </td>
     </tr>`).join('') :
-    `<tr><td colspan="7" style="padding:40px;text-align:center;color:var(--text3);font-size:13px">Sin resultados para "${q}"</td></tr>`;
+    `<tr><td colspan="7" style="padding:40px;text-align:center;color:var(--text3);font-size:13px">Sin resultados para "${escaparHTML(q)}"</td></tr>`;
 }
 
 function openPartnerModal(id=null) {
@@ -2193,17 +2193,17 @@ function renderStorageTable() {
     const ell = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:0';
     return `
       <tr>
-        <td style="${ell}" title="${p.code}">
+        <td style="${ell}" title="${escaparHTML(p.code)}">
           <div style="display:flex;align-items:center;gap:8px;min-width:0">
             ${typeBadge}
-            <span style="font-family:var(--mono);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${p.code}</span>
+            <span style="font-family:var(--mono);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escaparHTML(p.code)}</span>
           </div>
         </td>
         <td style="${ell}" title="${clientName}"><div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${clientName}</div></td>
         <td style="${ell}" title="${partnerName}"><div style="font-size:11px;color:var(--text2);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${partnerName}</div></td>
         <td style="font-family:var(--mono);font-size:12px;color:var(--accent);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:0">${locationText(p, true)}</td>
         <td class="td-mono" style="text-align:center">${p.qty}</td>
-        <td style="font-size:12px;color:var(--text2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:0" title="${p.contents||''}">${p.contents||'—'}</td>
+        <td style="font-size:12px;color:var(--text2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:0" title="${escaparHTML(p.contents||'')}">${escaparHTML(p.contents||'—')}</td>
         <td class="td-mono" style="text-align:center;font-weight:600;color:${days>30?'var(--red)':days>14?'var(--amber)':'var(--text)'}">${days}d</td>
         <td>${badge}</td>
         <td style="text-align:center">
@@ -2237,7 +2237,7 @@ function openNewPallet(codigo = '', tipo = 'Palet') {
   
   const partnerEl = document.getElementById('plt-partner');
   if(partnerEl) {
-    partnerEl.innerHTML = '<option value="">Ninguna / Cliente Directo</option>' + partners.map(p => `<option value="${p.id}">${p.company_name}</option>`).join('');
+    partnerEl.innerHTML = '<option value="">Ninguna / Cliente Directo</option>' + partners.map(p => `<option value="${p.id}">${escaparHTML(p.company_name)}</option>`).join('');
     partnerEl.value = '';
   }
   
@@ -2314,7 +2314,7 @@ function openPalletDetail(id) {
   const partnerLabel = p.partner_id ? (partners.find(c=>c.id===p.partner_id)?.company_name || '—') : '—';
   const B = 'font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--text3);margin-bottom:5px';
   const V = 'font-size:14px;font-weight:700;color:var(--text);line-height:1.3;word-break:break-word';
-  const tile = (label, value) => `<div style="background:var(--bg3);border:1px solid var(--border);border-radius:12px;padding:13px 16px"><div style="${B}">${label}</div><div style="${V}">${value}</div></div>`;
+  const tile = (label, value) => `<div style="background:var(--bg3);border:1px solid var(--border);border-radius:12px;padding:13px 16px"><div style="${B}">${label}</div><div style="${V}">${escaparHTML(value)}</div></div>`;
 
   document.getElementById('plt-dt-grid').innerHTML = `
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:13px">
@@ -2365,7 +2365,7 @@ function editPallet() {
   
   const partnerEl = document.getElementById('plt-partner');
   if(partnerEl) {
-    partnerEl.innerHTML = '<option value="">Ninguna / Cliente Directo</option>' + partners.map(x => `<option value="${x.id}">${x.company_name}</option>`).join('');
+    partnerEl.innerHTML = '<option value="">Ninguna / Cliente Directo</option>' + partners.map(x => `<option value="${x.id}">${escaparHTML(x.company_name)}</option>`).join('');
     partnerEl.value = p.partner_id || '';
   }
   

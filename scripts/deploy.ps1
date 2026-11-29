@@ -175,7 +175,7 @@ if ($Simular) {
 }
 
 Write-Host ''
-Write-Aviso 'El servicio se parará unos segundos y los usuarios tendrán que volver a iniciar sesión.'
+Write-Aviso 'El servicio se parará unos segundos (las sesiones abiertas se conservan).'
 if (-not $Si -and -not (Confirmar '¿Desplegar estos cambios en producción?')) {
     Write-Host '  Cancelado. No se ha cambiado nada.'
     exit 0
@@ -254,6 +254,6 @@ if (-not (Test-ServidorResponde)) { Volver-Atras 'La aplicación no responde con
 Write-Ok 'La aplicación responde'
 Registrar "OK  $cortoActual -> $cortoNuevo"
 Write-Titulo "DESPLIEGUE COMPLETADO ($cortoActual -> $cortoNuevo)"
-Write-Host '  Pide a los usuarios que recarguen el navegador (F5) y vuelvan a iniciar sesión.'
+Write-Host '  Pide a los usuarios que recarguen el navegador (F5) para cargar la versión nueva.'
 Write-Host "  Copia previa de los datos: copias_seguridad\backup_pre-deploy_$fecha.json"
 exit 0

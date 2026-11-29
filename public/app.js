@@ -31,7 +31,7 @@ function showToast(message, type = 'info', duration = 3200) {
     if (!container) return;
     const t = document.createElement('div');
     t.className = `myl-toast myl-toast--${type}`;
-    t.innerHTML = `<i class="fa-solid ${TOAST_ICONS[type]||TOAST_ICONS.info}" style="flex-shrink:0;font-size:14px"></i><span style="flex:1;line-height:1.4">${message}</span><button class="myl-toast-close" onclick="this.closest('.myl-toast').remove()" aria-label="Cerrar">✕</button>`;
+    t.innerHTML = `<i class="fa-solid ${escaparHTML(TOAST_ICONS[type]||TOAST_ICONS.info)}" style="flex-shrink:0;font-size:14px"></i><span style="flex:1;line-height:1.4">${escaparHTML(message)}</span><button class="myl-toast-close" onclick="this.closest('.myl-toast').remove()" aria-label="Cerrar">✕</button>`;
     container.appendChild(t);
     setTimeout(() => {
         t.classList.add('myl-toast--out');
@@ -331,6 +331,7 @@ window.fetch = async function(url, config = {}) {
         localStorage.removeItem('auth_token');
         localStorage.removeItem('auth_rol');
         localStorage.removeItem('auth_username');
+        if (window.socket) window.socket.disconnect();
         // Mostrar login sin recargar la página para no perder datos en memoria
         document.getElementById('auth-overlay').style.opacity = '0';
         document.getElementById('auth-overlay').classList.remove('hidden');
@@ -371,6 +372,7 @@ function resetInactividad() {
             localStorage.removeItem('auth_username');
             localStorage.removeItem('auth_foto');
             clearTimeout(inactividadTimer);
+            if (window.socket) window.socket.disconnect();
 
             // 2. Invalidar en el servidor (fire-and-forget)
             try {
@@ -445,10 +447,13 @@ async function procesarLogin() {
             // para no abrir una carrera con el interceptor de 401 que reabre el login.
             document.getElementById('auth-overlay').classList.add('hidden');
             aplicarRestriccionesRol();
-            inicializarApp();
-            // Si el servidor indica que debe cambiar contraseña, redirigir a perfil
             if (prfMustChange) {
-                setTimeout(() => navigate('perfil'), 300);
+                // Contraseña pendiente de cambiar: el servidor no entrega datos hasta que
+                // se cambie, así que solo se abre el perfil. Los datos se cargan después.
+                navigate('perfil');
+            } else {
+                inicializarApp();
+                conectarTiempoReal();
             }
         } else {
             errorEl.innerText = data.error || 'Credenciales incorrectas';
@@ -573,8 +578,14 @@ async function inicializarApp() {
     }
 }
 
-// Sincronización en tiempo real con WebSockets
-const socket = window.io ? io() : null;
+// Sincronización en tiempo real con WebSockets.
+// El servidor solo acepta la conexión con una sesión válida: el token se envía en
+// cada intento de conexión y no se conecta hasta haber iniciado sesión.
+const socket = window.io ? io({ autoConnect: false, auth: (cb) => cb({ token: authToken }) }) : null;
+window.socket = socket; // logística registra sus avisos al cargar (antes no llegaba a verlo)
+function conectarTiempoReal() {
+    if (socket && authToken && !socket.connected) socket.connect();
+}
 
 if (socket) {
     socket.on('datosActualizados', () => {
@@ -746,6 +757,11 @@ function avisarErrorGuardado(titulo, error) {
         html: `${escaparHTML(error || 'Error desconocido.')}<br><br><span style="font-size:13px;color:#64748b">Los cambios NO se han guardado. Puedes volver a intentarlo.</span>`,
         confirmButtonColor: '#7c3ae3'
     });
+}
+// Valor para pasar como argumento dentro de un atributo onclick="…": JSON (comillas y
+// barras escapadas) y después escapado para HTML. El navegador lo decodifica antes de ejecutarlo.
+function jsAttr(v) {
+    return escaparHTML(JSON.stringify(String(v ?? '')));
 }
 function escaparHTML(s) {
     return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
@@ -1287,7 +1303,7 @@ function renderSelectClientes() {
     const select = document.getElementById('fac-cliente');
     const valorActual = select.value;
     select.innerHTML = '<option value="">-- Elige un cliente --</option>' + 
-        clientes.map((c, i) => `<option value="${i}">${c.nombre} (${c.nif})</option>`).join('');
+        clientes.map((c, i) => `<option value="${i}">${escaparHTML(c.nombre)} (${escaparHTML(c.nif)})</option>`).join('');
     select.value = valorActual;
 }
 
@@ -1439,7 +1455,7 @@ function actualizarDashboard() {
             <div class="flex items-center gap-3 min-w-0">
                 <span class="font-mono text-xs text-purple-500 dark:text-purple-400 font-bold shrink-0">#${String(f.id).padStart(4,'0')}</span>
                 <div class="min-w-0">
-                    <p class="text-sm font-semibold text-slate-900 dark:text-white truncate">${f.cliente.nombre}</p>
+                    <p class="text-sm font-semibold text-slate-900 dark:text-white truncate">${escaparHTML(f.cliente.nombre)}</p>
                     <p class="text-xs text-slate-400">${formatFechaES(f.fecha)}</p>
                 </div>
             </div>
@@ -1451,14 +1467,14 @@ function actualizarDashboard() {
         <div class="flex items-center justify-between px-5 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
             <div class="flex items-center gap-3 min-w-0">
                 <div class="w-7 h-7 rounded-lg bg-emerald-50 dark:bg-emerald-900/20 flex items-center justify-center text-emerald-600 dark:text-emerald-400 font-bold text-xs shrink-0">
-                    ${c.nombre.substring(0,1).toUpperCase()}
+                    ${escaparHTML(c.nombre.substring(0,1).toUpperCase())}
                 </div>
                 <div class="min-w-0">
-                    <p class="text-sm font-semibold text-slate-900 dark:text-white truncate">${c.nombre}</p>
-                    <p class="text-xs text-slate-400 font-mono">${c.nif}</p>
+                    <p class="text-sm font-semibold text-slate-900 dark:text-white truncate">${escaparHTML(c.nombre)}</p>
+                    <p class="text-xs text-slate-400 font-mono">${escaparHTML(c.nif)}</p>
                 </div>
             </div>
-            <span class="text-xs px-2 py-0.5 rounded-md font-bold uppercase shrink-0 ml-2 ${c.tipo === 'Empresa' ? 'bg-purple-100 text-purple-600 dark:bg-purple-900/30 dark:text-purple-400' : 'bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-300'}">${c.tipo}</span>
+            <span class="text-xs px-2 py-0.5 rounded-md font-bold uppercase shrink-0 ml-2 ${c.tipo === 'Empresa' ? 'bg-purple-100 text-purple-600 dark:bg-purple-900/30 dark:text-purple-400' : 'bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-300'}">${escaparHTML(c.tipo)}</span>
         </div>
     `).join('') || '<p class="px-5 py-8 text-center text-slate-400 text-sm italic">Sin clientes registrados.</p>';
 
@@ -1484,22 +1500,22 @@ function actualizarTablas() {
             <td class="px-4 py-3">
                 <div class="flex items-center gap-3 min-w-0">
                     <div class="w-8 h-8 rounded-lg bg-purple-50 dark:bg-purple-900/20 flex items-center justify-center text-purple-600 dark:text-purple-400 font-bold text-sm shrink-0 group-hover:bg-purple-600 group-hover:text-white transition-all">
-                        ${c.nombre.substring(0, 1).toUpperCase()}
+                        ${escaparHTML(c.nombre.substring(0, 1).toUpperCase())}
                     </div>
                     <div class="min-w-0">
-                        <p class="font-semibold text-slate-900 dark:text-white text-sm truncate">${c.nombre}</p>
-                        <p class="text-xs text-slate-400 font-mono truncate">${c.nif}</p>
+                        <p class="font-semibold text-slate-900 dark:text-white text-sm truncate">${escaparHTML(c.nombre)}</p>
+                        <p class="text-xs text-slate-400 font-mono truncate">${escaparHTML(c.nif)}</p>
                     </div>
                 </div>
             </td>
             <td class="px-4 py-3 text-center">
                 <span class="inline-block px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${c.tipo === 'Empresa' ? 'bg-purple-100 text-purple-600 dark:bg-purple-900/30 dark:text-purple-400' : 'bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-300'}">
-                    ${c.tipo}
+                    ${escaparHTML(c.tipo)}
                 </span>
             </td>
             <td class="px-4 py-3 min-w-0">
-                <p class="text-xs text-slate-600 dark:text-slate-300 truncate"><i class="fa-solid fa-envelope w-4 mr-1.5 text-slate-400"></i>${c.email || '—'}</p>
-                <p class="text-xs text-slate-400 mt-0.5 truncate"><i class="fa-solid fa-phone w-4 mr-1.5"></i>${c.tlf || '—'}${c.pob ? ' · ' + c.pob : ''}</p>
+                <p class="text-xs text-slate-600 dark:text-slate-300 truncate"><i class="fa-solid fa-envelope w-4 mr-1.5 text-slate-400"></i>${escaparHTML(c.email || '—')}</p>
+                <p class="text-xs text-slate-400 mt-0.5 truncate"><i class="fa-solid fa-phone w-4 mr-1.5"></i>${escaparHTML(c.tlf || '—')}${escaparHTML(c.pob ? ' · ' + c.pob : '')}</p>
             </td>
             <td class="px-4 py-3">
                 <div class="flex justify-center gap-0.5">
@@ -1917,8 +1933,8 @@ function renderTablaFacturas() {
             <td class="px-4 py-3 font-mono text-purple-500 dark:text-purple-400 font-bold text-xs">#${String(f.id).padStart(4, '0')}</td>
             <td class="px-4 py-3 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">${formatFechaES(f.fecha)}</td>
             <td class="px-4 py-3 min-w-0">
-                <p class="font-semibold text-slate-900 dark:text-white text-sm truncate">${f.cliente.nombre}</p>
-                <p class="text-[10px] text-slate-400 font-mono truncate">${f.cliente.nif}</p>
+                <p class="font-semibold text-slate-900 dark:text-white text-sm truncate">${escaparHTML(f.cliente.nombre)}</p>
+                <p class="text-[10px] text-slate-400 font-mono truncate">${escaparHTML(f.cliente.nif)}</p>
             </td>
             <td class="px-4 py-3 text-right">
                 <p class="text-sm font-semibold text-slate-700 dark:text-slate-300">${f.subtotal.toFixed(2)}€</p>
@@ -2023,10 +2039,10 @@ async function generarHTMLFactura(f) {
                 </div>
                 <div>
                     <h4 style="border-bottom: 1px solid #e2e8f0; padding-bottom: 5px; margin-bottom: 10px; font-size: 12px; color: #94a3b8; text-transform: uppercase;">CLIENTE</h4>
-                    <p style="margin: 0; font-weight: bold;">${f.cliente.nombre}</p>
-                    <p style="margin: 2px 0; font-size: 13px;">NIF/CIF: ${f.cliente.nif}</p>
-                    <p style="margin: 2px 0; font-size: 13px;">${f.cliente.dir}</p>
-                    <p style="margin: 2px 0; font-size: 13px;">${f.cliente.cp} ${f.cliente.pob}</p>
+                    <p style="margin: 0; font-weight: bold;">${escaparHTML(f.cliente.nombre)}</p>
+                    <p style="margin: 2px 0; font-size: 13px;">NIF/CIF: ${escaparHTML(f.cliente.nif)}</p>
+                    <p style="margin: 2px 0; font-size: 13px;">${escaparHTML(f.cliente.dir)}</p>
+                    <p style="margin: 2px 0; font-size: 13px;">${escaparHTML(f.cliente.cp)} ${escaparHTML(f.cliente.pob)}</p>
                 </div>
             </div>
 
@@ -2040,7 +2056,7 @@ async function generarHTMLFactura(f) {
                 <tbody>
                     ${f.conceptos.map(l => `
                         <tr style="border-bottom: 1px solid #f1f5f9;">
-                            <td style="padding: 15px 12px; font-size: 14px;">${l.descripcion}</td>
+                            <td style="padding: 15px 12px; font-size: 14px;">${escaparHTML(l.descripcion)}</td>
                             <td style="padding: 15px 12px; text-align: right; font-size: 14px; font-weight: bold;">${l.importe.toFixed(2)}€</td>
                         </tr>
                     `).join('')}
@@ -2065,7 +2081,7 @@ async function generarHTMLFactura(f) {
             </div>
 
             <div style="margin-top: 60px; padding-top: 20px; border-top: 1px solid #f1f5f9; font-size: 11px; color: #94a3b8; line-height: 1.8;">
-                <p style="margin: 0;">Forma de pago: <strong style="color: #64748b;">${f.cliente.pago}</strong></p>
+                <p style="margin: 0;">Forma de pago: <strong style="color: #64748b;">${escaparHTML(f.cliente.pago)}</strong></p>
                 <p style="margin: 4px 0 0 0;">N&#250;mero de cuenta (IBAN): <strong style="color: #1e293b; font-size: 12px; letter-spacing: 0.05em;">ES27 0049 3753 1120 1402 0292</strong></p>
                 <p style="margin: 8px 0 0 0;">De acuerdo con la Ley Org&#225;nica 15/1999 de Protecci&#243;n de Datos de Car&#225;cter Personal, los datos del cliente ser&#225;n tratados con la debida confidencialidad.</p>
             </div>
@@ -2397,13 +2413,13 @@ async function cargarBackups() {
                     <td class="px-6 py-4 text-right text-sm text-slate-500">${formatBytes(bk.tamano)}</td>
                     <td class="px-6 py-4 text-center">
                         <div class="flex justify-center gap-1">
-                            <button onclick="restaurarBackup('${bk.nombre}')" title="Restaurar" class="p-2 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 transition-all">
+                            <button onclick="restaurarBackup(${jsAttr(bk.nombre)})" title="Restaurar" class="p-2 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 transition-all">
                                 <i class="fa-solid fa-clock-rotate-left text-sm"></i>
                             </button>
-                            <button onclick="descargarBackup('${bk.nombre}')" title="Descargar" class="p-2 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/20 transition-all">
+                            <button onclick="descargarBackup(${jsAttr(bk.nombre)})" title="Descargar" class="p-2 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/20 transition-all">
                                 <i class="fa-solid fa-download text-sm"></i>
                             </button>
-                            <button onclick="eliminarBackup('${bk.nombre}')" title="Eliminar" class="p-2 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 transition-all">
+                            <button onclick="eliminarBackup(${jsAttr(bk.nombre)})" title="Eliminar" class="p-2 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 transition-all">
                                 <i class="fa-solid fa-trash text-sm"></i>
                             </button>
                         </div>
@@ -2538,8 +2554,26 @@ async function restaurarBackup(nombre) {
     }
 }
 
-function descargarBackup(nombre) {
-    window.open(`/api/backup/descargar/${encodeURIComponent(nombre)}?token=${authToken}`, '_blank');
+// La descarga va con el token en la cabecera (como el resto de peticiones). Antes iba
+// en la URL (?token=…) y quedaba en el historial del navegador.
+async function descargarBackup(nombre) {
+    try {
+        const res = await fetch(`/api/backup/descargar/${encodeURIComponent(nombre)}`);
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.error || `Error ${res.status}`);
+        }
+        const url = URL.createObjectURL(await res.blob());
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = nombre;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (e) {
+        Swal.fire('Error', 'No se pudo descargar la copia: ' + escaparHTML(e.message), 'error');
+    }
 }
 
 async function eliminarBackup(nombre) {
@@ -2611,9 +2645,9 @@ async function cargarUsuarios() {
             <tr>
                 <td>
                     <div class="usr-identity">
-                        <div class="usr-avatar usr-avatar--${rc}">${initials(u.username)}</div>
+                        <div class="usr-avatar usr-avatar--${rc}">${escaparHTML(initials(u.username))}</div>
                         <div>
-                            <p class="usr-username">${u.username}${isMe ? `<span class="usr-you-tag"><i class="fa-solid fa-circle-dot" style="font-size:7px"></i> Tú</span>` : ''}</p>
+                            <p class="usr-username">${escaparHTML(u.username)}${isMe ? `<span class="usr-you-tag"><i class="fa-solid fa-circle-dot" style="font-size:7px"></i> Tú</span>` : ''}</p>
                             <p class="usr-since">Desde ${fecha} &nbsp;·&nbsp; <span style="color:#059669"><i class="fa-solid fa-lock" style="font-size:9px"></i> Cifrada</span></p>
                         </div>
                     </div>
@@ -2621,8 +2655,8 @@ async function cargarUsuarios() {
                 <td><span class="usr-role-badge usr-role-badge--${rc}">${rolLabel(u.rol)}</span></td>
                 <td>
                     <div class="usr-row-actions" style="justify-content:flex-end">
-                        ${puedoGestionar ? `<button onclick="resetearPassword('${u.username}')" class="usr-action-btn" title="Restablecer contraseña"><i class="fa-solid fa-key"></i></button>` : ''}
-                        ${!isProtected ? `<button onclick="borrarUsuario('${u.username}')" class="usr-action-btn danger" title="Eliminar usuario"><i class="fa-solid fa-trash-can"></i></button>` : `<span class="usr-action-btn disabled" title="Usuario protegido"><i class="fa-solid fa-shield"></i></span>`}
+                        ${puedoGestionar ? `<button onclick="resetearPassword(${jsAttr(u.username)})" class="usr-action-btn" title="Restablecer contraseña"><i class="fa-solid fa-key"></i></button>` : ''}
+                        ${!isProtected ? `<button onclick="borrarUsuario(${jsAttr(u.username)})" class="usr-action-btn danger" title="Eliminar usuario"><i class="fa-solid fa-trash-can"></i></button>` : `<span class="usr-action-btn disabled" title="Usuario protegido"><i class="fa-solid fa-shield"></i></span>`}
                     </div>
                 </td>
             </tr>`;
@@ -2636,9 +2670,10 @@ const formUsuario = document.getElementById('form-nuevo-usuario');
 if (formUsuario) {
     // Role card selection UX
     const roleHints = {
-        user:       'Acceso a facturación, clientes y presupuestos.',
-        admin:      'Todo lo anterior más gestión de logística (envíos, almacén, colaboradoras).',
-        superadmin: 'Acceso total incluyendo gestión de usuarios y copias de seguridad.'
+        // Deben coincidir con los permisos reales del servidor
+        user:       'Facturas, clientes, presupuestos y logística.',
+        admin:      'Todo lo anterior más usuarios (salvo superadmins), copias de seguridad y registro de actividad.',
+        superadmin: 'Acceso total: además, actualizaciones del sistema y gestión de otros superadmins.'
     };
     formUsuario.querySelectorAll('.usr-role-card').forEach(card => {
         card.addEventListener('click', () => {
@@ -2740,9 +2775,9 @@ async function cargarEventos() {
             return `
             <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/50 text-xs">
                 <td class="px-6 py-4 font-mono text-slate-500">${new Date(e.fecha).toLocaleString()}</td>
-                <td class="px-6 py-4 font-bold text-slate-700 dark:text-slate-300">@${e.usuario}</td>
-                <td class="px-6 py-4 ${color}">${e.accion}</td>
-                <td class="px-6 py-4">${e.info}</td>
+                <td class="px-6 py-4 font-bold text-slate-700 dark:text-slate-300">@${escaparHTML(e.usuario)}</td>
+                <td class="px-6 py-4 ${color}">${escaparHTML(e.accion)}</td>
+                <td class="px-6 py-4">${escaparHTML(e.info)}</td>
             </tr>
         `}).join('');
     } catch (e) {
@@ -2970,6 +3005,7 @@ document.getElementById('form-cambiar-pass')?.addEventListener('submit', async (
         });
         const data = await res.json();
         if (data.success) {
+            const eraObligatorio = prfMustChange;
             prfMustChange = false;
             showToast('Contraseña actualizada correctamente', 'success');
             document.getElementById('form-cambiar-pass').reset();
@@ -2977,9 +3013,12 @@ document.getElementById('form-cambiar-pass')?.addEventListener('submit', async (
             // Ocultar banner de primer login si estaba activo
             const banner = document.getElementById('perfil-force-banner');
             if (banner) banner.classList.remove('show');
-            // Si era primer login, redirigir al dashboard
-            if (prfMustChange === false && data.mustChangePassword === false) {
-                setTimeout(() => navigate('dashboard'), 1200);
+            // Si el cambio era obligatorio, el servidor aún no había entregado los datos:
+            // cargarlos ahora y pasar al panel
+            if (eraObligatorio || !datosYaCargados) {
+                await inicializarApp();
+                conectarTiempoReal();
+                setTimeout(() => navigate('dashboard'), 800);
             }
         } else {
             Swal.fire('Error', data.error || 'No se pudo cambiar la contraseña', 'error');
@@ -3017,14 +3056,14 @@ async function verificarSesionAlArranque() {
     if (!authToken) return; // No hay token guardado, mostrar login normalmente
     
     try {
-        // Usamos /api/datos como ping de verificación de sesión
-        const test = await originalFetch('/api/datos', {
+        // 1. ¿Sigue viva la sesión? Usuario, rol y cambio de contraseña pendiente se
+        //    toman del servidor, no de localStorage (que cualquiera puede modificar).
+        const ses = await originalFetch('/api/sesion', {
             headers: { 'Authorization': 'Bearer ' + authToken }
         });
-        
-        if (test.status === 401) {
-            // El servidor se reinició, token inválido — limpiar y mostrar login
-            console.log('[Arranque] Token expirado tras reinicio del servidor. Solicitando nueva sesión.');
+        if (ses.status === 401) {
+            // Sesión caducada o cerrada — limpiar y mostrar login
+            console.log('[Arranque] La sesión guardada ya no es válida. Solicitando nueva sesión.');
             authToken = null;
             localStorage.removeItem('auth_token');
             localStorage.removeItem('auth_rol');
@@ -3033,7 +3072,32 @@ async function verificarSesionAlArranque() {
             // El login ya es visible por defecto, no hacer nada más
             return;
         }
-        
+        if (!ses.ok) return;
+        const infoSesion = await ses.json();
+        usuarioActualUsername = infoSesion.username;
+        usuarioActualRol = infoSesion.rol;
+        usuarioActualFoto = infoSesion.foto || null;
+        localStorage.setItem('auth_username', usuarioActualUsername);
+        localStorage.setItem('auth_rol', usuarioActualRol);
+        prfMustChange = infoSesion.mustChangePassword === true;
+
+        if (prfMustChange) {
+            // Cambio de contraseña pendiente: solo el perfil hasta que la cambie
+            document.getElementById('auth-overlay').classList.add('hidden');
+            const dropUser = document.getElementById('dropdown-username');
+            if (dropUser) dropUser.innerText = usuarioActualUsername;
+            actualizarAvatarIndex();
+            resetInactividad();
+            aplicarRestriccionesRol();
+            navigate('perfil');
+            return;
+        }
+
+        // 2. Cargar los datos
+        const test = await originalFetch('/api/datos', {
+            headers: { 'Authorization': 'Bearer ' + authToken }
+        });
+
         if (test.ok) {
             // Sesión válida, cargar la app
             const data = await test.json();
@@ -3061,6 +3125,7 @@ async function verificarSesionAlArranque() {
             actualizarTablas();
             actualizarDashboard();
             agregarLinea();
+            conectarTiempoReal();
         }
     } catch(e) {
         // Error de red — el servidor puede estar arrancando aún
@@ -3129,7 +3194,7 @@ function inicializarSelectoresExportacion() {
     const nifConFacturas = new Set(facturas.map(f => f.cliente.nif));
     const clientesConFacturas = clientes.filter(c => nifConFacturas.has(c.nif));
     selCliente.innerHTML = clientesConFacturas.length > 0
-        ? clientesConFacturas.map(c => `<option value="${c.nif}">${c.nombre} (${c.nif})</option>`).join('')
+        ? clientesConFacturas.map(c => `<option value="${escaparHTML(c.nif)}">${escaparHTML(c.nombre)} (${escaparHTML(c.nif)})</option>`).join('')
         : '<option value="">— Sin clientes con facturas —</option>';
 
     // Actualizar contador al cambiar selects
@@ -3412,7 +3477,7 @@ function renderSelectClientesPresupuesto() {
     const select = document.getElementById('pres-cliente');
     const valorActual = select.value;
     select.innerHTML = '<option value="">-- Elige un cliente --</option>' +
-        clientes.map((c, i) => `<option value="${i}">${c.nombre} (${c.nif})</option>`).join('');
+        clientes.map((c, i) => `<option value="${i}">${escaparHTML(c.nombre)} (${escaparHTML(c.nif)})</option>`).join('');
     select.value = valorActual;
 }
 
@@ -3521,8 +3586,8 @@ function renderTablaPresupuestos() {
                 <td class="px-4 py-3 font-mono text-purple-500 dark:text-purple-400 font-bold text-xs whitespace-nowrap">P-${String(p.id).padStart(3, '0')}</td>
                 <td class="px-4 py-3 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">${formatFechaES(p.fecha)}</td>
                 <td class="px-4 py-3 min-w-0">
-                    <p class="font-semibold text-slate-900 dark:text-white text-sm truncate">${p.cliente.nombre}</p>
-                    <p class="text-[10px] text-slate-400 font-mono truncate">${p.cliente.nif}</p>
+                    <p class="font-semibold text-slate-900 dark:text-white text-sm truncate">${escaparHTML(p.cliente.nombre)}</p>
+                    <p class="text-[10px] text-slate-400 font-mono truncate">${escaparHTML(p.cliente.nif)}</p>
                 </td>
                 <td class="px-4 py-3 text-right">
                     <p class="font-bold text-slate-900 dark:text-white text-sm whitespace-nowrap">${p.total.toFixed(2)}€</p>
@@ -3549,8 +3614,8 @@ function renderTablaPresupuestos() {
                 <td class="px-4 py-3 font-mono text-purple-500 dark:text-purple-400 font-bold text-xs whitespace-nowrap">P-${String(p.id).padStart(3, '0')}</td>
                 <td class="px-4 py-3 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">${formatFechaES(p.fecha)}</td>
                 <td class="px-4 py-3 min-w-0">
-                    <p class="font-semibold text-slate-900 dark:text-white text-sm truncate">${p.cliente.nombre}</p>
-                    <p class="text-[10px] text-slate-400 font-mono truncate">${p.cliente.nif}</p>
+                    <p class="font-semibold text-slate-900 dark:text-white text-sm truncate">${escaparHTML(p.cliente.nombre)}</p>
+                    <p class="text-[10px] text-slate-400 font-mono truncate">${escaparHTML(p.cliente.nif)}</p>
                 </td>
                 <td class="px-4 py-3 text-right">
                     <p class="font-bold text-slate-900 dark:text-white text-sm whitespace-nowrap">${p.total.toFixed(2)}€</p>
@@ -3661,10 +3726,10 @@ function generarHTMLPresupuesto(p) {
                 </div>
                 <div>
                     <h4 style="border-bottom: 1px solid #e2e8f0; padding-bottom: 5px; margin-bottom: 10px; font-size: 12px; color: #94a3b8; text-transform: uppercase;">CLIENTE</h4>
-                    <p style="margin: 0; font-weight: bold;">${p.cliente.nombre}</p>
-                    <p style="margin: 2px 0; font-size: 13px;">NIF/CIF: ${p.cliente.nif}</p>
-                    <p style="margin: 2px 0; font-size: 13px;">${p.cliente.dir}</p>
-                    <p style="margin: 2px 0; font-size: 13px;">${p.cliente.cp} ${p.cliente.pob}</p>
+                    <p style="margin: 0; font-weight: bold;">${escaparHTML(p.cliente.nombre)}</p>
+                    <p style="margin: 2px 0; font-size: 13px;">NIF/CIF: ${escaparHTML(p.cliente.nif)}</p>
+                    <p style="margin: 2px 0; font-size: 13px;">${escaparHTML(p.cliente.dir)}</p>
+                    <p style="margin: 2px 0; font-size: 13px;">${escaparHTML(p.cliente.cp)} ${escaparHTML(p.cliente.pob)}</p>
                 </div>
             </div>
 
@@ -3678,7 +3743,7 @@ function generarHTMLPresupuesto(p) {
                 <tbody>
                     ${p.conceptos.map(l => `
                         <tr style="border-bottom: 1px solid #f1f5f9;">
-                            <td style="padding: 15px 12px; font-size: 14px;">${l.descripcion}</td>
+                            <td style="padding: 15px 12px; font-size: 14px;">${escaparHTML(l.descripcion)}</td>
                             <td style="padding: 15px 12px; text-align: right; font-size: 14px; font-weight: bold;">${l.importe.toFixed(2)}€</td>
                         </tr>
                     `).join('')}
@@ -3704,7 +3769,7 @@ function generarHTMLPresupuesto(p) {
 
             <div style="margin-top: 60px; padding-top: 20px; border-top: 1px solid #f1f5f9; font-size: 11px; color: #94a3b8; line-height: 1.8;">
                 <p style="margin: 0;">Este presupuesto tiene una validez de <strong style="color: #64748b;">30 días</strong> desde su fecha de emisión.</p>
-                <p style="margin: 4px 0 0 0;">Forma de pago: <strong style="color: #64748b;">${p.cliente.pago || 'Transferencia'}</strong></p>
+                <p style="margin: 4px 0 0 0;">Forma de pago: <strong style="color: #64748b;">${escaparHTML(p.cliente.pago || 'Transferencia')}</strong></p>
                 <p style="margin: 4px 0 0 0;">N&#250;mero de cuenta (IBAN): <strong style="color: #1e293b; font-size: 12px; letter-spacing: 0.05em;">ES27 0049 3753 1120 1402 0292</strong></p>
                 <p style="margin: 8px 0 0 0;">De acuerdo con la Ley Org&#225;nica 15/1999 de Protecci&#243;n de Datos de Car&#225;cter Personal, los datos del cliente ser&#225;n tratados con la debida confidencialidad.</p>
             </div>
@@ -3825,7 +3890,7 @@ function aceptarPresupuesto(index) {
 
     Swal.fire({
         title: '¿Aceptar presupuesto?',
-        html: `El presupuesto <strong>PRES-${String(p.id).padStart(3, '0')}</strong> se marcará como <span class="text-emerald-500 font-bold">Aceptado</span> y se generará automáticamente una factura para <strong>${p.cliente.nombre}</strong>.`,
+        html: `El presupuesto <strong>PRES-${String(p.id).padStart(3, '0')}</strong> se marcará como <span class="text-emerald-500 font-bold">Aceptado</span> y se generará automáticamente una factura para <strong>${escaparHTML(p.cliente.nombre)}</strong>.`,
         icon: 'question',
         showCancelButton: true,
         confirmButtonColor: '#059669',
@@ -4018,10 +4083,10 @@ async function actCargarHistorial() {
                                 ${(h.archivos || []).map(a => `<span class="text-[10px] font-mono bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 px-1.5 py-0.5 rounded">${a.split('/').pop()}</span>`).join('')}
                             </div>
                         </td>
-                        <td class="px-6 py-4 text-sm text-slate-500 dark:text-slate-400">${h.aplicadoPor || h.autor || '-'}</td>
+                        <td class="px-6 py-4 text-sm text-slate-500 dark:text-slate-400">${escaparHTML(h.aplicadoPor || h.autor || '-')}</td>
                         <td class="px-6 py-4 text-sm text-slate-600 dark:text-slate-400">
                             <ul class="list-disc list-inside space-y-0.5">
-                                ${(h.changelog || []).map(c => `<li>${c}</li>`).join('')}
+                                ${(h.changelog || []).map(c => `<li>${escaparHTML(c)}</li>`).join('')}
                             </ul>
                         </td>
                     </tr>`).join('')}
