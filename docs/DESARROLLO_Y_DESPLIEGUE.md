@@ -60,32 +60,27 @@ Para ver qué se desplegaría sin tocar nada, abre una consola en la carpeta de 
 `deploy.bat simular`.
 
 Después de desplegar, los usuarios tienen que recargar el navegador (F5) para cargar la versión nueva.
-Las sesiones se conservan entre reinicios. La única excepción es el primer despliegue de esta
-versión: la anterior guardaba las sesiones solo en memoria y todos tendrán que volver a entrar.
+Las sesiones se conservan entre reinicios.
 
-## Primera vez: transición
+Antes de cada despliegue, revisa la sección 9 de `docs/MYL_Facturacion_Documentacion.docx`:
+indica qué comprobar y qué cambia para los usuarios en el despliegue pendiente.
 
-Producción todavía tiene el `deploy.bat` antiguo, que no funciona (usa un nombre de servicio
-incorrecto). Por eso **el primer despliegue se hace a mano**. A partir de ahí ya se usa el `deploy.bat` nuevo.
+## Historia: el primer despliegue
 
-1. En desarrollo: commit, fusionar en `main` y `git push origin main` (ver arriba).
-2. En producción, con la aplicación sin usar:
-   - Crear una copia manual desde Administración → Copias de seguridad y descargarla.
-   - Abrir una consola **como administrador** en la carpeta de producción:
-     ```
-     cd /d "C:\Users\docas\Documents\MYL-FACTURACION copia"
-     git pull --ff-only origin main
-     REINICIAR_SERVICIO.bat
-     ```
-3. Comprobar lo indicado en la sección 9 de `docs/MYL_Facturacion_Documentacion.docx`.
-   Este primer despliegue incluye las correcciones críticas y la migración de ids de clientes.
+Producción tenía el `deploy.bat` antiguo, que no funcionaba (usaba un nombre de servicio
+incorrecto). Por eso el primer despliegue, el 8 de diciembre de 2026, se hizo **a mano**
+(`git pull --ff-only origin main` y `REINICIAR_SERVICIO.bat` en una consola de administrador).
+Desde entonces producción ya tiene el `deploy.bat` nuevo. El siguiente despliegue será el primero
+que lo use de verdad: conviene ejecutar antes `deploy.bat simular` y revisar después
+`actualizaciones\despliegues.log`.
 
 ## Reglas
 
 - **No editar nunca ficheros en la carpeta de producción.** Cualquier cambio en `public/` lo
   ven los usuarios al instante, aunque el servidor siga con el código anterior.
 - `entorno.json` solo en desarrollo.
-- **No emitir facturas de prueba en producción:** quedan selladas y no se pueden borrar.
+- **No emitir facturas de prueba en producción:** quedan selladas y no se pueden modificar ni
+  borrar (solo rectificar, lo que deja otra factura más).
 - Datos reales (`datos.sqlite`, `base_de_datos.json`, `copias_seguridad/`): nunca en git
   (ya están en `.gitignore`).
 - Cuando se integre VeriFactu, desarrollo debe usar siempre el entorno de **preproducción** de la AEAT.

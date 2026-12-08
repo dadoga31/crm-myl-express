@@ -17,8 +17,11 @@
 - Node 24 + Express (`servidor.js`). SQLite con `node:sqlite` (`db_sqlite.js`) y espejo
   `base_de_datos.json`. Frontend sin compilación en `public/` (`app.js`, `logistica.js`).
 - Los datos reales (`datos.sqlite*`, `base_de_datos.json`, `copias_seguridad/`) nunca van a git.
-- Las facturas emitidas son inmutables (normativa VeriFactu). No crees facturas de prueba
-  con datos de producción.
+- Las facturas emitidas son inmutables (RD 1619/2012 y, desde octubre de 2028, VeriFactu). No crees
+  facturas de prueba con datos de producción.
+- Reglas fiscales en `facturacion.js` (series INV- y R-, céntimos, IVA 21/10/4/0 con motivo,
+  rectificativas, huella). Las facturas solo se crean con `POST /api/facturas` y
+  `POST /api/facturas/:id/rectificar`; `POST /api/datos` guarda únicamente clientes.
 - Documentación, lista de hallazgos (numerados del 1 al 30) y hoja de ruta:
   `docs/MYL_Facturacion_Documentacion.docx`. Se regenera con `docs/generar-documentacion.js`.
 - Idioma: español en todo. El proyecto, la interfaz y también la comunicación con el usuario
