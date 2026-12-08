@@ -531,11 +531,6 @@ async function inicializarApp() {
         datosVersion = data.version ?? datosVersion; // Versión para control de concurrencia
         datosYaCargados = true; // ✅ Datos cargados, ya es seguro guardar
 
-        // Migración SIF: si hay facturas sin hash, guardar para que el servidor las selle
-        if (facturas.some(f => !f.hash)) {
-            await guardarDatosEnDisco();
-        }
-
         // Cargar presupuestos desde el servidor
         await cargarPresupuestosDelServidor();
         
@@ -614,10 +609,7 @@ async function sincronizarEnSegundoPlano() {
         actualizarTablas();
         actualizarDashboard();
 
-        const nextIdEl = document.getElementById('next-invoice-id');
-        if (nextIdEl && facturaEnEdicionIndex === null) {
-            nextIdEl.innerText = numeroFactura(siguienteIdFactura());
-        }
+        actualizarNumeroPrevisto();
         
         const viFac = document.getElementById('view-facturas');
         if (viFac && viFac.classList.contains('active')) {
@@ -648,13 +640,46 @@ let datosYaCargados = false;
 // Versión de los datos cargados (control de concurrencia: evita pisar cambios de otro usuario)
 let datosVersion = null;
 
-// ─── NUMERACIÓN Y CLIENTES ────────────────────────────────────────────────────
-// Siguiente número de factura: el mayor existente + 1 (no la cantidad de facturas)
-function siguienteIdFactura() {
-    return facturas.reduce((max, f) => Math.max(max, Number(f.id) || 0), 0) + 1;
+// ─── NUMERACIÓN E IMPORTES ────────────────────────────────────────────────────
+// El número definitivo lo asigna el servidor al emitir (facturacion.js). Series:
+// INV para las facturas y R para las rectificativas. Las facturas antiguas no
+// guardan `numSerie`: su número es INV- + id con 3 cifras, como se imprimieron.
+function numeroVisible(f) {
+    return f?.numSerie || `INV-${String(f?.id ?? 0).padStart(3, '0')}`;
 }
-function numeroFactura(id) {
-    return `INV-${String(id).padStart(3, '0')}`;
+function esRectificativa(f) {
+    return f?.tipo === 'rectificativa' || f?.serie === 'R';
+}
+// Número que recibirá la próxima factura de la serie (solo orientativo)
+function numeroPrevisto(serie = 'INV') {
+    const n = facturas
+        .filter(f => (f.serie || 'INV') === serie)
+        .reduce((max, f) => Math.max(max, Number(f.numero ?? f.id) || 0), 0) + 1;
+    return (serie === 'R' ? 'R-' : 'INV-') + String(n).padStart(3, '0');
+}
+// Id de la factura que se está rectificando (null = factura normal)
+let rectificandoFacturaId = null;
+function actualizarNumeroPrevisto() {
+    const el = document.getElementById('next-invoice-id');
+    if (el) el.innerText = numeroPrevisto(rectificandoFacturaId !== null ? 'R' : 'INV');
+}
+// Mismo cálculo que el servidor: céntimos enteros, medio céntimo hacia arriba,
+// total = base + cuota. Así lo que se ve antes de emitir es lo que se emite.
+function aCentimos(x) {
+    const n = Number(x) || 0;
+    const abs = Math.round(Number((Math.abs(n) * 100).toPrecision(15)));
+    return n < 0 && abs !== 0 ? -abs : abs;
+}
+function calcularImportesFactura(importes, ivaPorcentaje) {
+    const baseC = importes.reduce((s, x) => s + aCentimos(x), 0);
+    const cuotaBruta = baseC * ivaPorcentaje / 100;
+    const cuotaAbs = Math.round(Number(Math.abs(cuotaBruta).toPrecision(15)));
+    const cuotaC = cuotaBruta < 0 && cuotaAbs !== 0 ? -cuotaAbs : cuotaAbs;
+    return { subtotal: baseC / 100, iva: cuotaC / 100, total: (baseC + cuotaC) / 100 };
+}
+// El cliente de una factura: por id y, en las antiguas (sin id), por NIF
+function facturaEsDeCliente(f, cli) {
+    return !!cli && ((f.cliente?.id && f.cliente.id === cli.id) || (!!cli.nif && f.cliente?.nif === cli.nif));
 }
 // Id estable de cliente. crypto.randomUUID no existe por http en red local, así que
 // se usa getRandomValues (sí disponible) para generar 16 caracteres hex.
@@ -671,15 +696,17 @@ Object.defineProperty(window, 'appClientes', {
     set: () => { /* compatibilidad: la lista real siempre es `clientes` */ }
 });
 
-// ─── GUARDADO DE CLIENTES Y FACTURAS ──────────────────────────────────────────
-// Envía clientes+facturas al servidor. Devuelve { ok, conflicto, error }.
+// ─── GUARDADO DE CLIENTES ─────────────────────────────────────────────────────
+// Envía los clientes al servidor. Devuelve { ok, conflicto, error }.
+// Las facturas no se envían: solo las crea el servidor (emitirEnServidor) y,
+// una vez emitidas, no se modifican.
 async function enviarDatosAlServidor() {
     let response;
     try {
         response = await fetch('/api/datos', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ clientes, facturas, baseVersion: datosVersion })
+            body: JSON.stringify({ clientes, baseVersion: datosVersion })
         });
     } catch (e) {
         return { ok: false, error: 'No se pudo conectar con el servidor. Comprueba la red e inténtalo de nuevo.' };
@@ -687,7 +714,7 @@ async function enviarDatosAlServidor() {
     const data = await response.json().catch(() => ({}));
     if (response.ok) {
         if (data.version) datosVersion = data.version;
-        // El servidor devuelve las facturas ya selladas y los clientes con su id
+        // El servidor devuelve los datos completos (clientes con su id)
         if (Array.isArray(data.facturas)) facturas = data.facturas;
         if (Array.isArray(data.clientes)) clientes = data.clientes;
         return { ok: true };
@@ -767,13 +794,45 @@ function escaparHTML(s) {
     return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
 
-// Compatibilidad: guardar sin cambio previo (p. ej. para que el servidor selle facturas)
+// Compatibilidad: guardar sin cambio previo
 async function guardarDatosEnDisco() {
     const r = await guardarCambio(null);
     if (!r.ok) console.warn('[Guardado] No se pudo guardar:', r.error);
     return r;
 }
 window.guardarGlobal = guardarDatosEnDisco;
+
+// Emite una factura o rectificativa en el servidor, que la numera, calcula y sella.
+// Va en la misma cola que los guardados para no cruzarse con ellos.
+// Devuelve { ok, factura } o { ok: false, error }.
+function emitirEnServidor(ruta, cuerpo) {
+    const tarea = colaGuardado.then(async () => {
+        if (!authToken) return { ok: false, error: 'No hay sesión activa. Vuelve a iniciar sesión.' };
+        let response;
+        try {
+            response = await fetch(ruta, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(cuerpo)
+            });
+        } catch (e) {
+            return { ok: false, error: 'No se pudo conectar con el servidor. Antes de repetir, comprueba en la lista de facturas que no se haya emitido.' };
+        }
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.success) {
+            return { ok: false, error: data.error || `El servidor rechazó la factura (error ${response.status}).` };
+        }
+        // El servidor devuelve la lista completa ya actualizada
+        if (Array.isArray(data.facturas)) facturas = data.facturas;
+        if (Array.isArray(data.clientes)) clientes = data.clientes;
+        if (data.version) datosVersion = data.version;
+        datosYaCargados = true;
+        actualizarTablas();
+        return { ok: true, factura: data.factura };
+    });
+    colaGuardado = tarea.catch(() => {});
+    return tarea;
+}
 
 // API de clientes para el módulo de logística (mismo guardado seguro que facturación)
 window.crearClienteApp = async function (datos) {
@@ -868,8 +927,10 @@ function navigate(viewId, btnElement) {
     if (viewId === 'perfil') initPerfilSection();
     if (viewId === 'actualizaciones') actCargarHistorial();
     if (viewId === 'nueva-factura') {
+        // Entrar por el menú o por «Crear factura» abre siempre una factura normal
+        if (rectificandoFacturaId !== null) limpiarFormularioFactura();
         renderSelectClientes();
-        document.getElementById('next-invoice-id').innerText = numeroFactura(siguienteIdFactura());
+        actualizarNumeroPrevisto();
     }
     if (viewId === 'nuevo-presupuesto') {
         renderSelectClientesPresupuesto();
@@ -1040,14 +1101,10 @@ document.getElementById('form-editar-cliente').addEventListener('submit', async 
     const r = await guardarCambio(() => {
         const idx = clientes.findIndex(c => c.id === idCliente);
         if (idx === -1) throw new Error('Este cliente ya no existe (puede que otro usuario lo haya borrado).');
-        const oldNif = clientes[idx].nif;
-        // Conservar id y campos que este formulario no edita (p. ej. provincia)
-        const actualizado = { ...clientes[idx], ...datosModificados };
-        clientes[idx] = actualizado;
-        // Actualizar historial de facturas si cambió el NIF (referencia lógica)
-        facturas.forEach(f => {
-            if (f.cliente.nif === oldNif) f.cliente = { ...actualizado };
-        });
+        // Conservar id y campos que este formulario no edita (p. ej. provincia).
+        // Las facturas ya emitidas NO cambian: conservan los datos del cliente
+        // que tenían al emitirse. Para corregirlos, se emite una rectificativa.
+        clientes[idx] = { ...clientes[idx], ...datosModificados };
     });
     if (!r.ok) return avisarErrorGuardado('No se han guardado los cambios del cliente', r.error);
 
@@ -1108,7 +1165,7 @@ function verCliente(index) {
     document.getElementById('edit-cli-pob').value = cli.pob || '';
 
     // Cargar historial de Facturas del cliente
-    const histFacturas = facturas.filter(f => f.cliente.nif === cli.nif);
+    const histFacturas = facturas.filter(f => facturaEsDeCliente(f, cli));
     const totalFacturado = histFacturas.reduce((s, f) => s + (f.total || 0), 0);
     const totalStr = totalFacturado >= 1000
         ? `${(totalFacturado / 1000).toFixed(1)}k€`
@@ -1138,7 +1195,7 @@ function verCliente(index) {
             const globalIdx = facturas.indexOf(f);
             return `
             <tr class="group hover:bg-slate-50 dark:hover:bg-slate-800/50">
-                <td class="px-3 py-2.5 pl-5 font-mono text-xs font-bold text-purple-500 dark:text-purple-400">#${String(f.id).padStart(5, '0')}</td>
+                <td class="px-3 py-2.5 pl-5 font-mono text-xs font-bold text-purple-500 dark:text-purple-400">${escaparHTML(numeroVisible(f))}</td>
                 <td class="px-3 py-2.5 text-sm text-slate-600 dark:text-slate-300">${formatFechaES(f.fecha)}</td>
                 <td class="px-3 py-2.5 text-right font-bold text-slate-900 dark:text-white">${f.total.toFixed(2)}€</td>
                 <td class="px-3 py-2.5 pr-4 text-center">
@@ -1243,7 +1300,6 @@ window.borrarClientePorId = borrarClientePorId;
 
 // --- LÓGICA DE FACTURACIÓN ---
 let lineasCount = 0;
-let facturaEnEdicionIndex = null;
 function agregarLinea() {
     lineasCount++;
     const tbody = document.getElementById('lineas-factura');
@@ -1286,124 +1342,207 @@ function eliminarLinea(id) {
 }
 
 function calcularTotales() {
-    let subtotal = 0;
-    document.querySelectorAll('.imp-linea').forEach(input => subtotal += parseFloat(input.value) || 0);
-    const ivaPorcentaje = parseFloat(document.getElementById('fac-iva-porcentaje').value) || 0;
-    const iva = subtotal * (ivaPorcentaje / 100);
-    const total = subtotal + iva;
+    const importes = [...document.querySelectorAll('.imp-linea')].map(input => parseFloat(input.value) || 0);
+    const ivaPorcentaje = Number(document.getElementById('fac-iva-porcentaje').value) || 0;
+    const { subtotal, iva, total } = calcularImportesFactura(importes, ivaPorcentaje);
 
     document.getElementById('fac-subtotal').innerText = subtotal.toFixed(2) + ' €';
     document.getElementById('fac-iva').innerText = iva.toFixed(2) + ' €';
     document.getElementById('fac-total').innerText = total.toFixed(2) + ' €';
-    
+    actualizarBloqueExencion();
+
     return { subtotal, iva, total };
+}
+
+// Con IVA 0 % hay que indicar el motivo (exenta, no sujeta…); con «Otro», escribirlo
+function actualizarBloqueExencion() {
+    const sinIva = Number(document.getElementById('fac-iva-porcentaje').value) === 0;
+    const otra = document.getElementById('fac-exencion').value === 'otra';
+    document.getElementById('bloque-exencion').classList.toggle('hidden', !sinIva);
+    document.getElementById('fac-exencion-texto').classList.toggle('hidden', !(sinIva && otra));
+}
+// Motivos de factura sin IVA tal como aparecen en el formulario (código → texto)
+function opcionesExencion() {
+    return Object.fromEntries([...document.querySelectorAll('#fac-exencion option')]
+        .filter(o => o.value).map(o => [o.value, o.textContent]));
 }
 
 function renderSelectClientes() {
     const select = document.getElementById('fac-cliente');
     const valorActual = select.value;
-    select.innerHTML = '<option value="">-- Elige un cliente --</option>' + 
-        clientes.map((c, i) => `<option value="${i}">${escaparHTML(c.nombre)} (${escaparHTML(c.nif)})</option>`).join('');
+    select.innerHTML = '<option value="">-- Elige un cliente --</option>' +
+        clientes.filter(c => c.id).map(c => `<option value="${escaparHTML(c.id)}">${escaparHTML(c.nombre)} (${escaparHTML(c.nif)})</option>`).join('');
     select.value = valorActual;
+}
+
+// ─── RECTIFICATIVAS ───────────────────────────────────────────────────────────
+// Una factura emitida no se modifica: se emite una rectificativa (serie R) con
+// la diferencia. El formulario de factura se reutiliza en «modo rectificativa».
+function rectificarFactura(index) {
+    const f = facturas[index];
+    if (!f) return;
+    if (esRectificativa(f)) {
+        return Swal.fire({
+            icon: 'info',
+            title: 'Es una rectificativa',
+            html: `Las rectificativas no se rectifican. Si hay que corregir algo más, emite otra rectificativa de la factura original <b>${escaparHTML(f.rectifica?.numSerie || '')}</b>.`,
+            confirmButtonColor: '#7c3ae3'
+        });
+    }
+    navigate('nueva-factura', null);
+    rectificandoFacturaId = f.id;
+
+    document.getElementById('bloque-rectificativa').classList.remove('hidden');
+    document.getElementById('bloque-cliente-factura').classList.add('hidden');
+    document.getElementById('fac-cliente').required = false;
+    document.getElementById('rect-original').textContent = numeroVisible(f);
+    document.getElementById('rect-original-detalle').textContent =
+        `Emitida el ${formatFechaES(f.fecha)} · ${f.cliente?.nombre || ''} (${f.cliente?.nif || ''}) · Total ${Number(f.total).toFixed(2)} €`;
+    document.getElementById('rect-motivo').value = '';
+    document.getElementById('rect-datos-actuales').checked = false;
+    document.getElementById('next-invoice-label').textContent = 'Rectificativa Nº';
+    document.getElementById('btn-emitir').innerHTML = 'EMITIR RECTIFICATIVA <i class="fa-solid fa-paper-plane ml-2"></i>';
+
+    // Mismo IVA (y motivo sin IVA) que la original
+    const selIva = document.getElementById('fac-iva-porcentaje');
+    selIva.value = [...selIva.options].some(o => Number(o.value) === Number(f.ivaPorcentaje)) ? String(f.ivaPorcentaje) : '21';
+    document.getElementById('fac-exencion').value = f.exencion?.codigo || '';
+    document.getElementById('fac-exencion-texto').value = f.exencion?.codigo === 'otra' ? f.exencion.texto : '';
+
+    document.getElementById('lineas-factura').innerHTML = '';
+    lineasCount = 0;
+    agregarLinea();
+    actualizarNumeroPrevisto();
+    calcularTotales();
+}
+
+// Rellena las líneas con los conceptos de la original en negativo (anulación total)
+function rellenarAnulacionCompleta() {
+    const f = facturas.find(x => x.id === rectificandoFacturaId);
+    if (!f) return;
+    document.getElementById('lineas-factura').innerHTML = '';
+    lineasCount = 0;
+    (f.conceptos || []).forEach(c => {
+        agregarLinea();
+        const trs = document.querySelectorAll('#lineas-factura tr');
+        const tr = trs[trs.length - 1];
+        tr.querySelector('.desc-linea').value = c.descripcion;
+        tr.querySelector('.imp-linea').value = (-aCentimos(c.importe) / 100).toFixed(2);
+    });
+    const motivo = document.getElementById('rect-motivo');
+    if (!motivo.value.trim()) motivo.value = `Anulación completa de la factura ${numeroVisible(f)}`;
+    calcularTotales();
+}
+
+// Deja el formulario como una factura nueva vacía (sale del modo rectificativa)
+function limpiarFormularioFactura() {
+    rectificandoFacturaId = null;
+    document.getElementById('form-factura').reset();
+    document.getElementById('bloque-rectificativa').classList.add('hidden');
+    document.getElementById('bloque-cliente-factura').classList.remove('hidden');
+    document.getElementById('fac-cliente').required = true;
+    document.getElementById('next-invoice-label').textContent = 'Factura Nº';
+    document.getElementById('btn-emitir').innerHTML = 'EMITIR FACTURA <i class="fa-solid fa-paper-plane ml-2"></i>';
+    document.getElementById('lineas-factura').innerHTML = '';
+    lineasCount = 0;
+    agregarLinea();
+    actualizarNumeroPrevisto();
+    calcularTotales();
 }
 
 document.getElementById('form-factura').addEventListener('submit', function(e) {
     e.preventDefault();
-    const form = this;
-    const indexCli = document.getElementById('fac-cliente').value;
-    if (!indexCli) return Swal.fire('Error', 'Debes seleccionar un cliente.', 'warning');
+    const original = rectificandoFacturaId !== null ? facturas.find(f => f.id === rectificandoFacturaId) : null;
+    if (rectificandoFacturaId !== null && !original) {
+        return Swal.fire('Error', 'La factura que estabas rectificando ya no existe. Recarga la página.', 'error');
+    }
+    const cliente = original ? null : clientes.find(c => c.id === document.getElementById('fac-cliente').value);
+    if (!original && !cliente) return Swal.fire('Error', 'Debes seleccionar un cliente.', 'warning');
 
     const descs = document.querySelectorAll('.desc-linea');
     const imps = document.querySelectorAll('.imp-linea');
-
     if (descs.length === 0) return Swal.fire('Sin líneas', 'Añade al menos un concepto a la factura.', 'info');
 
-    const concepts = [];
+    const conceptos = [];
     for (let i = 0; i < descs.length; i++) {
-        concepts.push({ descripcion: descs[i].value, importe: parseFloat(imps[i].value) || 0 });
+        conceptos.push({ descripcion: descs[i].value.trim(), importe: parseFloat(imps[i].value) || 0 });
     }
 
-    const { subtotal, iva, total } = calcularTotales();
-    const ivaPorcentaje = parseFloat(document.getElementById('fac-iva-porcentaje').value) || 0;
-    const esEdicion = facturaEnEdicionIndex !== null;
-    // Capturar ya el cliente y la factura en edición: si llegan datos de otro usuario
-    // mientras se confirma, los índices pueden cambiar.
-    const clienteSel = { ...clientes[indexCli] };
-    const idEnEdicion = esEdicion ? facturas[facturaEnEdicionIndex]?.id : null;
+    const ivaPorcentaje = Number(document.getElementById('fac-iva-porcentaje').value);
+    let exencion = null;
+    if (ivaPorcentaje === 0) {
+        const codigo = document.getElementById('fac-exencion').value;
+        const texto = document.getElementById('fac-exencion-texto').value.trim();
+        if (!codigo) return Swal.fire('Falta el motivo', 'Una factura sin IVA debe indicar el motivo. Elígelo debajo de los conceptos.', 'warning');
+        if (codigo === 'otra' && texto.length < 5) return Swal.fire('Falta el motivo', 'Escribe el motivo por el que la factura no lleva IVA.', 'warning');
+        exencion = { codigo, texto };
+    }
+    const { subtotal, total } = calcularTotales();
 
-    // Confirmación antes de emitir/guardar
+    let ruta, cuerpo, titulo, detalle;
+    if (original) {
+        const motivo = document.getElementById('rect-motivo').value.trim();
+        if (motivo.length < 5) return Swal.fire('Falta el motivo', 'Describe el motivo de la rectificación: se imprime en la factura.', 'warning');
+        ruta = `/api/facturas/${encodeURIComponent(original.id)}/rectificar`;
+        cuerpo = {
+            causa: document.getElementById('rect-causa').value,
+            motivo,
+            conceptos,
+            ivaPorcentaje,
+            exencion,
+            datosClienteActuales: document.getElementById('rect-datos-actuales').checked,
+        };
+        titulo = '¿Emitir la rectificativa?';
+        detalle = `Rectifica: <b>${escaparHTML(numeroVisible(original))}</b><br>` +
+                  `Cliente: <b>${escaparHTML(original.cliente?.nombre)}</b><br>` +
+                  `Importe de la rectificativa: <b>${total.toFixed(2)} €</b>`;
+    } else {
+        if (subtotal < 0) {
+            return Swal.fire('Importe negativo', 'El total de una factura no puede ser negativo. Para devolver o descontar importes ya facturados, rectifica la factura original.', 'warning');
+        }
+        ruta = '/api/facturas';
+        cuerpo = { clienteId: cliente.id, conceptos, ivaPorcentaje, exencion };
+        titulo = '¿Emitir esta factura?';
+        detalle = `Cliente: <b>${escaparHTML(cliente.nombre)}</b><br>` +
+                  `Total: <b>${total.toFixed(2)} €</b> <span style="color:#94a3b8">(IVA ${ivaPorcentaje}%)</span>`;
+    }
+
+    // Confirmación antes de emitir. La emisión se hace DENTRO de la confirmación:
+    // el éxito solo se muestra si el servidor la ha numerado y guardado.
     Swal.fire({
-        title: esEdicion ? '¿Guardar los cambios?' : '¿Emitir esta factura?',
-        html: `Cliente: <b>${escaparHTML(clienteSel.nombre)}</b><br>` +
-              `Total: <b>${total.toFixed(2)} €</b> <span style="color:#94a3b8">(IVA ${ivaPorcentaje}%)</span>`,
+        title: titulo,
+        html: detalle + '<br><br><span style="font-size:12px;color:#64748b">Una vez emitida no se podrá modificar ni borrar.</span>',
         icon: 'question',
         showCancelButton: true,
         confirmButtonColor: '#7c3ae3',
         cancelButtonColor: '#64748b',
-        confirmButtonText: esEdicion ? 'Sí, guardar cambios' : 'Sí, emitir factura',
+        confirmButtonText: original ? 'Sí, emitir rectificativa' : 'Sí, emitir factura',
         cancelButtonText: 'Cancelar',
         showLoaderOnConfirm: true,
         allowOutsideClick: () => !Swal.isLoading(),
-        // Guardar DENTRO de la confirmación: el éxito solo se muestra si el servidor lo confirma
-        preConfirm: () => guardarCambio(() => {
-            if (esEdicion) {
-                const f = facturas.find(x => x.id === idEnEdicion);
-                if (!f) throw new Error('La factura que estabas editando ya no existe.');
-                if (f.hash) throw new Error('Esta factura ya está sellada y no puede modificarse.');
-                // Mantenemos misma ID y fecha original
-                Object.assign(f, { cliente: clienteSel, conceptos: concepts, subtotal, iva, ivaPorcentaje, total });
-                return f;
-            }
-            // Nueva factura: el número se calcula sobre la lista real del servidor
-            // (si hay que reintentar por conflicto, se recalcula con los datos frescos)
-            const nuevaFactura = {
-                id: siguienteIdFactura(),
-                fecha: new Date().toISOString().split('T')[0], // ISO YYYY-MM-DD
-                cliente: { ...clienteSel },
-                conceptos: concepts.map(c => ({ ...c })),
-                subtotal, iva, ivaPorcentaje, total
-            };
-            facturas.push(nuevaFactura);
-            return nuevaFactura;
-        })
+        preConfirm: () => emitirEnServidor(ruta, cuerpo)
     }).then((result) => {
         if (!result.isConfirmed) return;
         const r = result.value;
         if (!r || !r.ok) {
             // El formulario NO se limpia: el usuario puede reintentar sin volver a teclear
-            avisarErrorGuardado(esEdicion ? 'No se han guardado los cambios' : 'La factura NO se ha emitido', r?.error);
+            avisarErrorGuardado(original ? 'La rectificativa NO se ha emitido' : 'La factura NO se ha emitido', r?.error);
             return;
         }
-        const mensajeExito = esEdicion
-            ? 'Cambios guardados correctamente.'
-            : `La factura ${numeroFactura(r.resultado.id)} se ha emitido y guardado.`;
-
         Swal.fire({
-            title: esEdicion ? 'Factura Actualizada' : 'Factura Emitida',
-            text: mensajeExito,
+            title: original ? 'Rectificativa emitida' : 'Factura emitida',
+            text: `La factura ${numeroVisible(r.factura)} se ha emitido y guardado.`,
             icon: 'success',
             confirmButtonColor: '#7c3ae3'
         }).then(() => {
-            form.reset();
-            document.getElementById('lineas-factura').innerHTML = '';
-            agregarLinea();
-            calcularTotales();
-            actualizarTablas();
-            // Resetear botones y modo
-            document.getElementById('btn-emitir').innerHTML = 'EMITIR FACTURA <i class="fa-solid fa-paper-plane ml-2"></i>';
-            facturaEnEdicionIndex = null;
+            limpiarFormularioFactura();
             navigate('facturas', document.querySelectorAll('.nav-btn')[2]);
         });
     });
 });
 
 function cancelarEdicion() {
-    document.getElementById('form-factura').reset();
-    document.getElementById('lineas-factura').innerHTML = '';
-    agregarLinea();
-    calcularTotales();
-    facturaEnEdicionIndex = null;
-    document.getElementById('btn-emitir').innerHTML = 'EMITIR FACTURA <i class="fa-solid fa-paper-plane ml-2"></i>';
+    limpiarFormularioFactura();
     navigate('facturas', document.querySelectorAll('.nav-btn')[2]);
 }
 
@@ -1453,7 +1592,7 @@ function actualizarDashboard() {
     fTab.innerHTML = facturas.slice(-5).reverse().map(f => `
         <div class="flex items-center justify-between px-5 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
             <div class="flex items-center gap-3 min-w-0">
-                <span class="font-mono text-xs text-purple-500 dark:text-purple-400 font-bold shrink-0">#${String(f.id).padStart(4,'0')}</span>
+                <span class="font-mono text-xs text-purple-500 dark:text-purple-400 font-bold shrink-0">${escaparHTML(numeroVisible(f))}</span>
                 <div class="min-w-0">
                     <p class="text-sm font-semibold text-slate-900 dark:text-white truncate">${escaparHTML(f.cliente.nombre)}</p>
                     <p class="text-xs text-slate-400">${formatFechaES(f.fecha)}</p>
@@ -1908,7 +2047,7 @@ function renderTablaFacturas() {
     const q = (filtroFacturaTexto || '').toLowerCase().trim();
     if (q) {
         lista = lista.filter(({ f }) => {
-            const campos = `${f.id} ${f.fecha} ${formatFechaES(f.fecha)} ${f.cliente?.nombre || ''} ${f.cliente?.nif || ''} ${f.total}`.toLowerCase();
+            const campos = `${numeroVisible(f)} ${f.fecha} ${formatFechaES(f.fecha)} ${f.cliente?.nombre || ''} ${f.cliente?.nif || ''} ${f.total}`.toLowerCase();
             return campos.includes(q);
         });
     }
@@ -1927,10 +2066,27 @@ function renderTablaFacturas() {
         return;
     }
 
+    // Facturas que tienen alguna rectificativa (para marcarlas en la lista)
+    const rectificadas = new Map();
+    facturas.forEach(r => {
+        if (!r.rectifica) return;
+        const nums = rectificadas.get(r.rectifica.id) || [];
+        nums.push(numeroVisible(r));
+        rectificadas.set(r.rectifica.id, nums);
+    });
+
     tbody.innerHTML = lista.map(({ f, indexReal }) => {
+        const esRect = esRectificativa(f);
+        const etiqueta = esRect
+            ? `<span class="block text-[9px] font-bold uppercase tracking-wide text-amber-600 dark:text-amber-400" title="${escaparHTML(f.rectifica?.motivo || '')}">Rectifica ${escaparHTML(f.rectifica?.numSerie || '')}</span>`
+            : (rectificadas.has(f.id)
+                ? `<span class="block text-[9px] font-bold uppercase tracking-wide text-slate-400" title="Rectificada por ${escaparHTML(rectificadas.get(f.id).join(', '))}">Rectificada</span>`
+                : '');
+        const btnRectificar = esRect ? '' :
+            `<button onclick="rectificarFactura(${indexReal})" class="btn-icon" title="Rectificar (corregir con una factura rectificativa)"><i class="fa-solid fa-rotate-left"></i></button>`;
         return `
         <tr class="group hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors">
-            <td class="px-4 py-3 font-mono text-purple-500 dark:text-purple-400 font-bold text-xs">#${String(f.id).padStart(4, '0')}</td>
+            <td class="px-4 py-3 font-mono text-purple-500 dark:text-purple-400 font-bold text-xs whitespace-nowrap">${escaparHTML(numeroVisible(f))}${etiqueta}</td>
             <td class="px-4 py-3 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">${formatFechaES(f.fecha)}</td>
             <td class="px-4 py-3 min-w-0">
                 <p class="font-semibold text-slate-900 dark:text-white text-sm truncate">${escaparHTML(f.cliente.nombre)}</p>
@@ -1944,9 +2100,8 @@ function renderTablaFacturas() {
             <td class="px-4 py-3">
                 <div class="flex justify-center gap-0.5">
                     <button onclick="verVistaPrevia(${indexReal})" class="btn-icon" title="Vista Previa"><i class="fa-solid fa-eye"></i></button>
-                    <button onclick="editarFactura(${indexReal})" class="btn-icon" title="Editar"><i class="fa-solid fa-pen"></i></button>
                     <button onclick="descargarPDF(${indexReal})" class="btn-icon" title="PDF"><i class="fa-solid fa-file-pdf"></i></button>
-                    <button onclick="borrarFacturaLegal(${indexReal})" class="btn-icon danger" title="Borrar"><i class="fa-solid fa-trash-can"></i></button>
+                    ${btnRectificar}
                 </div>
             </td>
         </tr>
@@ -1987,33 +2142,23 @@ function limpiarFiltrosFacturas() {
 
 // --- FUNCIONES AVANZADAS FACTURAS (CRUD & PDF) ---
 async function generarHTMLFactura(f) {
-    // Generar QR con los campos obligatorios del SIF (RD 1007/2023)
-    let qrDataUrl = '';
-    try {
-        if (typeof QRCode !== 'undefined') {
-            const qrContent = `https://dadoga31.github.io/myl-verificar/#n=INV-${String(f.id).padStart(3,'0')}&f=${f.fecha}&t=${f.total.toFixed(2)}&h=${f.hash || 'PENDIENTE'}`;
-            // qrcodejs trabaja con DOM; creamos un div temporal para extraer el canvas
-            qrDataUrl = await new Promise(resolve => {
-                const div = document.createElement('div');
-                div.style.cssText = 'position:absolute;left:-9999px;top:0;';
-                document.body.appendChild(div);
-                try {
-                    new QRCode(div, { text: qrContent, width: 96, height: 96, correctLevel: QRCode.CorrectLevel.M });
-                } catch(e2) { document.body.removeChild(div); resolve(''); return; }
-                setTimeout(() => {
-                    const canvas = div.querySelector('canvas');
-                    const img = div.querySelector('img');
-                    const url = canvas ? canvas.toDataURL('image/png') : (img ? img.src : '');
-                    document.body.removeChild(div);
-                    resolve(url);
-                }, 80);
-            });
-        }
-    } catch(e) { /* sin QR si falla la librería */ }
-
-    const hashTexto = f.hash
-        ? `${f.hash.slice(0,8).toUpperCase()}...${f.hash.slice(-8).toUpperCase()}`
-        : 'PENDIENTE';
+    // Sin QR ni «sello» impresos: el sistema todavía no es VERI*FACTU (aplazado a
+    // octubre de 2028) y la factura no debe afirmar un cumplimiento que no tiene.
+    const esRect = esRectificativa(f);
+    const causasRect = {
+        R1: 'Error fundado en derecho, devolución, descuento, cambio de precio u operación anulada (art. 80 Uno, Dos y Seis de la Ley 37/1992)',
+        R4: 'Otras causas',
+    };
+    const bloqueRectificativa = esRect && f.rectifica ? `
+            <div style="margin: -25px 0 35px 0; padding: 12px 16px; border: 1px solid #fcd34d; background: #fffbeb; border-radius: 6px; font-size: 13px; line-height: 1.6; color: #334155;">
+                <p style="margin: 0; font-weight: bold; color: #92400e;">Rectifica la factura ${escaparHTML(f.rectifica.numSerie)} de fecha ${formatFechaES(f.rectifica.fecha)}</p>
+                <p style="margin: 2px 0 0 0;">Causa: ${escaparHTML(causasRect[f.rectifica.causa] || f.rectifica.causa)}</p>
+                <p style="margin: 2px 0 0 0;">Motivo: ${escaparHTML(f.rectifica.motivo)}</p>
+            </div>` : '';
+    const textoExencion = f.exencion?.texto
+        ? `<p style="margin: 0; font-size: 12px; font-weight: bold; color: #334155;">${escaparHTML(f.exencion.texto)}</p>`
+        : '';
+    const eur = n => Number(n || 0).toFixed(2);
 
     return `
         <div id="invoice-render" style="padding: 40px; background: white; color: #334155; font-family: sans-serif; width: 800px; max-width: 100%; box-sizing: border-box; margin: 0 auto;">
@@ -2023,11 +2168,12 @@ async function generarHTMLFactura(f) {
                     <p style="margin: 0; font-size: 14px; color: #64748b; font-weight: bold; letter-spacing: 0.05em;">EXPRESS LOGÍSTICA</p>
                 </div>
                 <div style="text-align: right;">
-                    <h2 style="margin: 0; font-size: 20px;">FACTURA</h2>
-                    <p style="margin: 5px 0; font-size: 16px; font-weight: bold; color: #1e293b;">#INV-${String(f.id).padStart(3, '0')}</p>
+                    <h2 style="margin: 0; font-size: 20px;">${esRect ? 'FACTURA RECTIFICATIVA' : 'FACTURA'}</h2>
+                    <p style="margin: 5px 0; font-size: 16px; font-weight: bold; color: #1e293b;">Nº ${escaparHTML(numeroVisible(f))}</p>
                     <p style="margin: 0; font-size: 12px; color: #64748b;">Fecha: ${formatFechaES(f.fecha)}</p>
                 </div>
             </div>
+            ${bloqueRectificativa}
 
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 40px; margin-bottom: 50px;">
                 <div>
@@ -2057,7 +2203,7 @@ async function generarHTMLFactura(f) {
                     ${f.conceptos.map(l => `
                         <tr style="border-bottom: 1px solid #f1f5f9;">
                             <td style="padding: 15px 12px; font-size: 14px;">${escaparHTML(l.descripcion)}</td>
-                            <td style="padding: 15px 12px; text-align: right; font-size: 14px; font-weight: bold;">${l.importe.toFixed(2)}€</td>
+                            <td style="padding: 15px 12px; text-align: right; font-size: 14px; font-weight: bold;">${eur(l.importe)}€</td>
                         </tr>
                     `).join('')}
                 </tbody>
@@ -2067,34 +2213,26 @@ async function generarHTMLFactura(f) {
                 <div style="width: 250px;">
                     <div style="display: flex; justify-content: space-between; padding: 5px 0;">
                         <span style="font-size: 14px; color: #64748b;">Base Imponible</span>
-                        <span style="font-size: 14px; font-weight: bold;">${f.subtotal.toFixed(2)}€</span>
+                        <span style="font-size: 14px; font-weight: bold;">${eur(f.subtotal)}€</span>
                     </div>
                     <div style="display: flex; justify-content: space-between; padding: 5px 0;">
                         <span style="font-size: 14px; color: #64748b;">IVA (${f.ivaPorcentaje !== undefined ? f.ivaPorcentaje : 21}%)</span>
-                        <span style="font-size: 14px; font-weight: bold;">${f.iva.toFixed(2)}€</span>
+                        <span style="font-size: 14px; font-weight: bold;">${eur(f.iva)}€</span>
                     </div>
                     <div style="display: flex; justify-content: space-between; padding: 15px 0; border-top: 2px solid #e2e8f0; margin-top: 10px;">
                         <span style="font-size: 18px; font-weight: bold; color: #1e293b;">TOTAL</span>
-                        <span style="font-size: 22px; font-weight: 900; color: #7c3ae3;">${f.total.toFixed(2)}€</span>
+                        <span style="font-size: 22px; font-weight: 900; color: #7c3ae3;">${eur(f.total)}€</span>
                     </div>
                 </div>
             </div>
 
             <div style="margin-top: 60px; padding-top: 20px; border-top: 1px solid #f1f5f9; font-size: 11px; color: #94a3b8; line-height: 1.8;">
-                <p style="margin: 0;">Forma de pago: <strong style="color: #64748b;">${escaparHTML(f.cliente.pago)}</strong></p>
+                ${textoExencion}
+                <p style="margin: ${textoExencion ? '8px' : '0'} 0 0 0;">Forma de pago: <strong style="color: #64748b;">${escaparHTML(f.cliente.pago)}</strong></p>
                 <p style="margin: 4px 0 0 0;">N&#250;mero de cuenta (IBAN): <strong style="color: #1e293b; font-size: 12px; letter-spacing: 0.05em;">ES27 0049 3753 1120 1402 0292</strong></p>
                 <p style="margin: 8px 0 0 0;">De acuerdo con la Ley Org&#225;nica 15/1999 de Protecci&#243;n de Datos de Car&#225;cter Personal, los datos del cliente ser&#225;n tratados con la debida confidencialidad.</p>
             </div>
 
-            <div style="margin-top: 24px; padding-top: 16px; border-top: 1.5px dashed #e2e8f0; display: flex; align-items: flex-start; gap: 16px;">
-                ${qrDataUrl ? `<img src="${qrDataUrl}" style="width: 80px; height: 80px; flex-shrink: 0; border: 1px solid #e2e8f0; border-radius: 4px;">` : ''}
-                <div style="font-size: 10px; color: #94a3b8; line-height: 1.7;">
-                    <p style="margin: 0; font-weight: 700; color: #475569; font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase;">Sistema Inform&#225;tico de Facturaci&#243;n (SIF)</p>
-                    <p style="margin: 2px 0;">Factura expedida mediante sistema de facturaci&#243;n verificable conforme a Ley 11/2021 y RD 1007/2023.</p>
-                    <p style="margin: 2px 0;">Sello de integridad: <span style="font-family: 'Courier New', monospace; color: #334155; font-size: 10px;">${hashTexto}</span></p>
-                    ${f.hash_anterior ? `<p style="margin: 2px 0;">Encadenada con factura anterior.</p>` : ''}
-                </div>
-            </div>
         </div>
     `;
 }
@@ -2130,7 +2268,7 @@ async function imprimirFacturaDirecta(index) {
         <!DOCTYPE html>
         <html>
         <head>
-            <title>Factura ${String(f.id).padStart(5, '0')}</title>
+            <title>Factura ${escaparHTML(numeroVisible(f))}</title>
             <style>
                 body { margin: 0; padding: 0; background: white; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
                 @media print {
@@ -2169,7 +2307,7 @@ async function descargarPDF(index) {
     if (!f) return;
 
     const html = await generarHTMLFactura(f);
-    const filename = `Factura_${String(f.id).padStart(5, '0')}.pdf`;
+    const filename = `Factura_${numeroVisible(f)}.pdf`;
 
     // Create a temporary container in the main document
     // It must be visible to html2canvas (not display:none) but positioned offscreen
@@ -2217,89 +2355,8 @@ async function descargarPDF(index) {
     }
 }
 
-function borrarFacturaLegal(index) {
-    const fCheck = facturas[index];
-    if (fCheck && fCheck.hash) {
-        Swal.fire({
-            title: 'Factura sellada — no eliminable',
-            html: 'Esta factura ya ha sido <b>sellada con sello de integridad SHA-256</b> y forma parte de la cadena de registro obligatoria según la <b>Ley 11/2021</b> y el <b>RD 1007/2023</b>.<br><br>Las facturas emitidas no pueden eliminarse. Si necesitas anularla, emite una <b>factura rectificativa</b>.',
-            icon: 'error',
-            confirmButtonColor: '#7c3ae3',
-            confirmButtonText: 'Entendido'
-        });
-        return;
-    }
-    Swal.fire({
-        title: '¿Eliminar Factura?',
-        html: "Esta acción borrará la factura del registro. <br><br><b>ATENCIÓN:</b> El número de factura quedará inutilizado para mantener la legalidad fiscal y evitar duplicidades automáticas posteriores.",
-        icon: 'warning',
-        showCancelButton: true,
-        confirmButtonColor: '#ef4444',
-        cancelButtonColor: '#334155',
-        confirmButtonText: 'Sí, eliminar',
-        cancelButtonText: 'Cancelar'
-    }).then(async (result) => {
-        if (!result.isConfirmed) return;
-        const idBorrar = fCheck.id;
-        const r = await guardarCambio(() => {
-            const idx = facturas.findIndex(f => f.id === idBorrar);
-            if (idx === -1) return; // ya no existe
-            if (facturas[idx].hash) throw new Error('La factura ya está sellada y no puede eliminarse.');
-            facturas.splice(idx, 1);
-        });
-        if (!r.ok) return avisarErrorGuardado('No se ha eliminado la factura', r.error);
-        Swal.fire({
-            title: 'Eliminada',
-            text: 'La factura ha sido borrada del sistema.',
-            icon: 'success',
-            timer: 2000,
-            showConfirmButton: false
-        });
-    });
-}
-
-function editarFactura(index) {
-    const f = facturas[index];
-    if (f && f.hash) {
-        Swal.fire({
-            title: 'Factura bloqueada',
-            html: 'Esta factura tiene un <b>sello de integridad</b> y no puede modificarse según la normativa de facturación informática (<b>Ley 11/2021 / RD 1007/2023</b>).<br><br>Para corregir un error, emite una <b>factura rectificativa</b> referenciando la original.',
-            icon: 'warning',
-            confirmButtonColor: '#7c3ae3',
-            confirmButtonText: 'Entendido'
-        });
-        return;
-    }
-    facturaEnEdicionIndex = index;
-
-    // Poblar Selector de Cliente
-    renderSelectClientes();
-    const clienteIndex = clientes.findIndex(c => c.nif === f.cliente.nif);
-    if (clienteIndex !== -1) {
-        document.getElementById('fac-cliente').value = clienteIndex;
-    }
-
-    // Configurar ID
-    document.getElementById('next-invoice-id').innerText = `INV-${String(f.id).padStart(3, '0')} (EDICIÓN)`;
-
-    // Poblar Líneas
-    document.getElementById('lineas-factura').innerHTML = '';
-    lineasCount = 0;
-    f.conceptos.forEach(c => {
-        agregarLinea();
-        const trs = document.querySelectorAll('#lineas-factura tr');
-        const lastTr = trs[trs.length - 1];
-        lastTr.querySelector('.desc-linea').value = c.descripcion;
-        lastTr.querySelector('.imp-linea').value = c.importe;
-    });
-
-    calcularTotales();
-
-    document.getElementById('btn-emitir').innerHTML = 'GUARDAR CAMBIOS <i class="fa-solid fa-save ml-2"></i>';
-
-    // Navegar y activar edición
-    navigate('nueva-factura', null);
-}
+// Las facturas emitidas no se editan ni se borran (el servidor lo impide).
+// Para corregir una, se emite una rectificativa: ver rectificarFactura().
 
 // --- MANEJO DEL TEMA (LIGHT/DARK MODE) ---
 
@@ -3338,15 +3395,15 @@ async function lanzarExportacion(modo) {
         try {
             const pdfBlob = await html2pdf().set({
                 margin: [5, 5, 5, 5],
-                filename: `Factura_${String(f.id).padStart(5,'0')}.pdf`,
+                filename: `Factura_${numeroVisible(f)}.pdf`,
                 image: { type: 'jpeg', quality: 0.95 },
                 html2canvas: { scale: 2, useCORS: true, logging: false, backgroundColor: '#ffffff' },
                 jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
             }).from(element).outputPdf('blob');
 
-            carpeta.file(`Factura_INV-${String(f.id).padStart(5,'0')}_${f.cliente.nombre.replace(/[^a-zA-Z0-9_\-]/g, '_')}.pdf`, pdfBlob);
+            carpeta.file(`Factura_${numeroVisible(f)}_${f.cliente.nombre.replace(/[^a-zA-Z0-9_\-]/g, '_')}.pdf`, pdfBlob);
         } catch(err) {
-            console.error(`Error generando PDF para factura ${f.id}:`, err);
+            console.error(`Error generando PDF para factura ${numeroVisible(f)}:`, err);
         } finally {
             document.body.removeChild(tempDiv);
         }
@@ -3900,24 +3957,59 @@ function aceptarPresupuesto(index) {
     }).then(async result => {
         if (!result.isConfirmed) return;
 
-        // 1. Crear y GUARDAR la factura primero. Si falla, el presupuesto no se toca.
-        const r = await guardarCambio(() => {
-            const nueva = {
-                id: siguienteIdFactura(),
-                fecha: new Date().toISOString().split('T')[0], // ISO YYYY-MM-DD
-                cliente: { ...p.cliente },
-                conceptos: p.conceptos.map(c => ({ ...c })),
-                subtotal: p.subtotal,
-                iva: p.iva,
-                ivaPorcentaje: p.ivaPorcentaje,
-                total: p.total,
-                origenPresupuesto: `PRES-${String(p.id).padStart(3, '0')}` // referencia al presupuesto original
-            };
-            facturas.push(nueva);
-            return nueva;
+        // La factura se emite con los datos ACTUALES del cliente (los que haya en su ficha)
+        const cli = clientes.find(c => p.cliente?.id && c.id === p.cliente.id)
+            || clientes.find(c => c.nif && c.nif === p.cliente?.nif);
+        if (!cli) {
+            return Swal.fire({ icon: 'warning', title: 'Cliente no encontrado', confirmButtonColor: '#7c3ae3',
+                text: 'El cliente de este presupuesto ya no está en el directorio. Vuelve a crearlo y edita el presupuesto antes de aceptarlo.' });
+        }
+        const ivaPorcentaje = Number(p.ivaPorcentaje ?? 21);
+        if (![21, 10, 4, 0].includes(ivaPorcentaje)) {
+            return Swal.fire({ icon: 'warning', title: 'Tipo de IVA no válido', confirmButtonColor: '#7c3ae3',
+                text: `El presupuesto lleva un IVA del ${ivaPorcentaje} %. Edítalo con 21, 10, 4 o 0 % antes de aceptarlo.` });
+        }
+        // Sin IVA: pedir el motivo, que se imprime en la factura
+        let exencion = null;
+        if (ivaPorcentaje === 0) {
+            const { value: codigo } = await Swal.fire({
+                title: 'Motivo de la factura sin IVA',
+                input: 'select',
+                inputOptions: opcionesExencion(),
+                inputPlaceholder: '-- Elige el motivo --',
+                inputValidator: v => (!v ? 'Elige un motivo' : undefined),
+                showCancelButton: true,
+                cancelButtonText: 'Cancelar',
+                confirmButtonColor: '#7c3ae3'
+            });
+            if (!codigo) return;
+            let texto = '';
+            if (codigo === 'otra') {
+                const { value } = await Swal.fire({
+                    title: 'Escribe el motivo',
+                    input: 'text',
+                    inputPlaceholder: 'Motivo y artículo de la ley',
+                    inputValidator: v => ((v || '').trim().length < 5 ? 'Escribe el motivo' : undefined),
+                    showCancelButton: true,
+                    cancelButtonText: 'Cancelar',
+                    confirmButtonColor: '#7c3ae3'
+                });
+                if (!value) return;
+                texto = value.trim();
+            }
+            exencion = { codigo, texto };
+        }
+
+        // 1. Emitir la factura primero (la numera el servidor). Si falla, el presupuesto no se toca.
+        const r = await emitirEnServidor('/api/facturas', {
+            clienteId: cli.id,
+            conceptos: (p.conceptos || []).map(c => ({ descripcion: c.descripcion, importe: c.importe })),
+            ivaPorcentaje,
+            exencion,
+            origenPresupuesto: `PRES-${String(p.id).padStart(3, '0')}` // referencia al presupuesto original
         });
         if (!r.ok) return avisarErrorGuardado('No se ha creado la factura', r.error);
-        const nuevaFactura = r.resultado;
+        const nuevaFactura = r.factura;
 
         // 2. Marcar el presupuesto como aceptado y vincularlo a la factura
         const pres = presupuestos.find(x => x.id === p.id) || p;
@@ -3934,7 +4026,7 @@ function aceptarPresupuesto(index) {
             Swal.fire({
                 icon: 'warning',
                 title: 'Factura creada, presupuesto sin actualizar',
-                html: `Se creó la factura <strong>${numeroFactura(nuevaFactura.id)}</strong>, pero no se pudo marcar el presupuesto como aceptado:<br>${escaparHTML(rp.error)}<br><br>No vuelvas a aceptarlo para no duplicar la factura.`,
+                html: `Se creó la factura <strong>${escaparHTML(numeroVisible(nuevaFactura))}</strong>, pero no se pudo marcar el presupuesto como aceptado:<br>${escaparHTML(rp.error)}<br><br>No vuelvas a aceptarlo para no duplicar la factura.`,
                 confirmButtonColor: '#7c3ae3'
             });
             return;
@@ -3942,7 +4034,7 @@ function aceptarPresupuesto(index) {
 
         Swal.fire({
             title: '¡Presupuesto Aceptado!',
-            html: `Se ha creado la factura <strong>${numeroFactura(nuevaFactura.id)}</strong> para <strong>${escaparHTML(p.cliente.nombre)}</strong> correctamente.`,
+            html: `Se ha creado la factura <strong>${escaparHTML(numeroVisible(nuevaFactura))}</strong> para <strong>${escaparHTML(p.cliente.nombre)}</strong> correctamente.`,
             icon: 'success',
             confirmButtonColor: '#059669',
             confirmButtonText: 'Ver Facturas'

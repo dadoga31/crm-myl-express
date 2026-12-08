@@ -6,6 +6,7 @@ const os = require('os');
 const http = require('http');
 const { Server } = require('socket.io');
 const { abrirEImportar } = require('./db_sqlite');
+const facturacion = require('./facturacion');
 
 // ─── ENTORNO (producción / desarrollo) ───────────────────────────────────────
 // Producción NO lleva configuración: puerto 3000, accesible desde toda la red.
@@ -580,36 +581,46 @@ app.get('/api/datos', requireAuth, (req, res) => {
     res.json({ clientes: dbData.clientes, facturas: dbData.facturas, version: datosVersion });
 });
 
-// Guardar nuevos datos desde la interfaz
+// Guardar los clientes desde la interfaz.
+// Las facturas NO se guardan aquí: solo se crean con POST /api/facturas (emitir) y
+// /api/facturas/:id/rectificar, y una vez emitidas no se modifican ni se borran.
 app.post('/api/datos', requireAuth, (req, res) => {
     const clientesEntrantes = req.body.clientes;
     const facturasEntrantes = req.body.facturas;
 
     // ─── PROTECCIÓN CRÍTICA ANTI-BORRADO ACCIDENTAL ───────────────────────────
     // Rechazar si los datos no son arrays válidos
-    if (!Array.isArray(clientesEntrantes) || !Array.isArray(facturasEntrantes)) {
+    if (!Array.isArray(clientesEntrantes) || (facturasEntrantes !== undefined && !Array.isArray(facturasEntrantes))) {
         return res.status(400).json({ success: false, error: 'Formato de datos inválido.' });
+    }
+
+    // Un navegador con la versión anterior de la aplicación todavía envía la lista
+    // de facturas. Si coincide con la del servidor no pasa nada; si la ha cambiado
+    // (editar, borrar o añadir), se rechaza: hay que recargar para usar la versión nueva.
+    if (facturasEntrantes !== undefined && JSON.stringify(facturasEntrantes) !== JSON.stringify(dbData.facturas)) {
+        console.warn(`[FACTURAS] ${req.usuarioLogueado} intentó modificar facturas desde una versión antigua de la aplicación. Rechazado.`);
+        return res.status(409).json({
+            success: false,
+            recargar: true,
+            error: 'Esta pantalla usa una versión anterior de la aplicación. Recarga la página (F5) y repite la operación.'
+        });
     }
 
     // Rechazar si el cliente intenta enviar datos vacíos cuando el servidor ya tiene datos
     // Esto ocurre cuando la página se recarga antes de que se carguen los datos del servidor
-    const hayDatosEnServidor = dbData.clientes.length > 0 || dbData.facturas.length > 0;
-    const clienteEnviaVacio = clientesEntrantes.length === 0 && facturasEntrantes.length === 0;
-    
-    if (hayDatosEnServidor && clienteEnviaVacio) {
-        console.warn(`[SEGURIDAD] ${req.usuarioLogueado} intentó guardar datos vacíos cuando el servidor tiene ${dbData.clientes.length} clientes y ${dbData.facturas.length} facturas. Operación RECHAZADA.`);
-        return res.status(409).json({ 
-            success: false, 
-            error: 'Operación rechazada: se intentó sobreescribir la base de datos con datos vacíos. Recarga la página para sincronizar.' 
+    if (dbData.clientes.length > 0 && clientesEntrantes.length === 0) {
+        console.warn(`[SEGURIDAD] ${req.usuarioLogueado} intentó guardar una lista de clientes vacía cuando el servidor tiene ${dbData.clientes.length}. Operación RECHAZADA.`);
+        return res.status(409).json({
+            success: false,
+            error: 'Operación rechazada: se intentó sobreescribir la base de datos con datos vacíos. Recarga la página para sincronizar.'
         });
     }
 
     // Protección adicional: no permitir pérdida masiva de datos sin confirmación explícita
     // Si la petición borraría más del 50% de los datos existentes, registrar advertencia
     const perdidaClientes = dbData.clientes.length > 0 && clientesEntrantes.length < dbData.clientes.length * 0.5;
-    const perdidaFacturas = dbData.facturas.length > 1 && facturasEntrantes.length < dbData.facturas.length * 0.5;
-    if (perdidaClientes || perdidaFacturas) {
-        console.warn(`[ADVERTENCIA] ${req.usuarioLogueado} está guardando una reducción masiva de datos. Clientes: ${dbData.clientes.length}→${clientesEntrantes.length}, Facturas: ${dbData.facturas.length}→${facturasEntrantes.length}`);
+    if (perdidaClientes) {
+        console.warn(`[ADVERTENCIA] ${req.usuarioLogueado} está guardando una reducción masiva de clientes: ${dbData.clientes.length}→${clientesEntrantes.length}`);
         // Crear backup de emergencia antes de ejecutar
         try {
             const fecha = new Date().toISOString().replace(/[:.]/g, '-');
@@ -635,61 +646,110 @@ app.post('/api/datos', requireAuth, (req, res) => {
         });
     }
 
-    // Dos facturas con el mismo número nunca deben llegar a guardarse
-    const idsVistos = new Set();
-    for (const f of facturasEntrantes) {
-        if (idsVistos.has(f?.id)) {
-            return res.status(400).json({ success: false, error: `Número de factura duplicado (${f.id}). Recarga la página y vuelve a intentarlo.` });
-        }
-        idsVistos.add(f?.id);
-    }
-
-    const prevFacLength = dbData.facturas.length;
+    const prevCliLength = dbData.clientes.length;
     asegurarIdsClientes(clientesEntrantes); // por si llega algún cliente sin id (navegador con versión antigua)
     dbData.clientes = clientesEntrantes;
-
-    // ─── HASH CHAINING (Fase 1 — Normativa SIF, Ley 11/2021 / RD 1007/2023) ──
-    // Procesar facturas en orden de ID para encadenar hashes correctamente.
-    // Solo se asigna hash a facturas nuevas (sin hash previo).
-    const porId = [...facturasEntrantes].sort((a, b) => (a.id || 0) - (b.id || 0));
-    let ultimoHash = '';
-    for (const f of porId) {
-        if (f.hash) { ultimoHash = f.hash; continue; } // ya sellada, conservar cadena
-        const contenido = JSON.stringify({
-            id: f.id,
-            fecha: f.fecha,
-            nif: f.cliente?.nif || '',
-            conceptos: f.conceptos,
-            subtotal: f.subtotal,
-            iva: f.iva,
-            ivaPorcentaje: f.ivaPorcentaje,
-            total: f.total,
-            hash_anterior: ultimoHash
-        });
-        f.hash = crypto.createHash('sha256').update(contenido, 'utf8').digest('hex');
-        f.hash_anterior = ultimoHash;
-        ultimoHash = f.hash;
-    }
-    // ─────────────────────────────────────────────────────────────────────────
-
-    dbData.facturas = facturasEntrantes;
 
     guardarDB();
     datosVersion = Date.now(); // Nueva versión tras un guardado correcto
 
-    if (dbData.facturas.length > prevFacLength) {
-        registrarEvento(req.usuarioLogueado, 'INVOICE_ADD', `Se añadió/guardó una factura. (Total: ${dbData.facturas.length})`);
-    } else if (dbData.facturas.length < prevFacLength) {
-        registrarEvento(req.usuarioLogueado, 'INVOICE_DELETE', `Factura(s) eliminadas. (Total: ${dbData.facturas.length})`);
+    if (dbData.clientes.length > prevCliLength) {
+        registrarEvento(req.usuarioLogueado, 'CLIENT_ADD', `Cliente(s) añadido(s). (Total: ${dbData.clientes.length})`);
+    } else if (dbData.clientes.length < prevCliLength) {
+        registrarEvento(req.usuarioLogueado, 'CLIENT_DELETE', `Cliente(s) eliminado(s). (Total: ${dbData.clientes.length})`);
     } else {
-        registrarEvento(req.usuarioLogueado, 'DATA_SAVE', 'Base de datos sincronizada/actualizada');
+        registrarEvento(req.usuarioLogueado, 'DATA_SAVE', 'Clientes actualizados');
     }
 
     // Emitir mensaje por WebSockets a todos los clientes que la base de datos cambió
     io.emit('datosActualizados');
 
-    // Devolver facturas con hashes ya asignados (y clientes con su id) para que el frontend los tenga de inmediato
+    // Devolver los datos completos (clientes con su id) para que el frontend los tenga de inmediato
     res.json({ success: true, version: datosVersion, facturas: dbData.facturas, clientes: dbData.clientes });
+});
+
+// ─── EMISIÓN DE FACTURAS ──────────────────────────────────────────────────────
+// El servidor numera, calcula los importes en céntimos, copia los datos del
+// cliente y sella. Node atiende las peticiones de una en una, así que dos
+// emisiones simultáneas nunca reciben el mismo número.
+function registrarFacturaNueva(req, res, factura, accion, info) {
+    dbData.facturas.push(factura);
+    try {
+        guardarDB();
+    } catch (e) {
+        dbData.facturas.pop(); // no dejar en memoria una factura que no está en disco
+        console.error('[Facturas] No se pudo guardar la factura:', e);
+        return res.status(500).json({ success: false, error: 'No se pudo guardar la factura en la base de datos. No se ha emitido.' });
+    }
+    datosVersion = Date.now();
+    registrarEvento(req.usuarioLogueado, accion, info);
+    io.emit('datosActualizados');
+    res.json({ success: true, factura, version: datosVersion, facturas: dbData.facturas, clientes: dbData.clientes });
+}
+
+function errorDeFactura(res, e) {
+    if (e instanceof facturacion.ErrorFactura) return res.status(400).json({ success: false, error: e.message });
+    console.error('[Facturas] Error inesperado:', e);
+    return res.status(500).json({ success: false, error: 'Error inesperado al emitir la factura. No se ha emitido.' });
+}
+
+// Emitir una factura ordinaria
+app.post('/api/facturas', requireAuth, (req, res) => {
+    const b = req.body || {};
+    const cliente = dbData.clientes.find(c => c.id === b.clienteId);
+    if (!cliente) {
+        return res.status(400).json({ success: false, error: 'El cliente no existe (puede que otro usuario lo haya borrado). Recarga la página.' });
+    }
+    let factura;
+    try {
+        factura = facturacion.crearFactura(dbData.facturas, {
+            cliente,
+            conceptos: b.conceptos,
+            ivaPorcentaje: b.ivaPorcentaje,
+            exencion: b.exencion,
+            origenPresupuesto: b.origenPresupuesto,
+            usuario: req.usuarioLogueado,
+        });
+    } catch (e) {
+        return errorDeFactura(res, e);
+    }
+    registrarFacturaNueva(req, res, factura, 'INVOICE_ADD',
+        `Factura ${factura.numSerie} emitida a ${factura.cliente.nombre} por ${factura.total.toFixed(2)} €`);
+});
+
+// Emitir una rectificativa de una factura ya emitida
+app.post('/api/facturas/:id/rectificar', requireAuth, (req, res) => {
+    const b = req.body || {};
+    const original = dbData.facturas.find(f => String(f.id) === String(req.params.id));
+    if (!original) {
+        return res.status(404).json({ success: false, error: 'La factura que quieres rectificar no existe.' });
+    }
+    // Por defecto se mantienen los datos del cliente de la factura original. Si lo que
+    // se corrige son esos datos, se toman los actuales de su ficha.
+    let cliente = original.cliente;
+    if (b.datosClienteActuales) {
+        cliente = dbData.clientes.find(c => (original.cliente.id && c.id === original.cliente.id))
+            || dbData.clientes.find(c => c.nif && c.nif === original.cliente.nif);
+        if (!cliente) {
+            return res.status(400).json({ success: false, error: 'No se encuentra la ficha actual de este cliente (puede que se haya borrado o cambiado de NIF).' });
+        }
+    }
+    let factura;
+    try {
+        factura = facturacion.crearRectificativa(dbData.facturas, original, {
+            cliente,
+            causa: b.causa,
+            motivo: b.motivo,
+            conceptos: b.conceptos,
+            ivaPorcentaje: b.ivaPorcentaje,
+            exencion: b.exencion,
+            usuario: req.usuarioLogueado,
+        });
+    } catch (e) {
+        return errorDeFactura(res, e);
+    }
+    registrarFacturaNueva(req, res, factura, 'INVOICE_RECTIFY',
+        `Rectificativa ${factura.numSerie} de ${factura.rectifica.numSerie} (${factura.total.toFixed(2)} €). Motivo: ${factura.rectifica.motivo}`);
 });
 
 // --- ENDPOINTS DE PRESUPUESTOS ---

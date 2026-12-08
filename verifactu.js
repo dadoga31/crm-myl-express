@@ -89,10 +89,11 @@ function fechaHoraHuso(date = new Date()) {
          `${signo}${oh}:${om}`;
 }
 
-// Número + serie de la factura. Debe ser correlativo, único, y COINCIDIR con el
-// número impreso en la factura y en el QR. (Alinear la plantilla al activar VeriFactu.)
+// Número + serie de la factura. Debe COINCIDIR con el impreso en la factura y en
+// el QR: es el `numSerie` que asigna el servidor (INV-029, R-001). Las facturas
+// antiguas no lo guardan y se imprimen como INV- + id con 3 cifras.
 function numSerieFactura(factura) {
-  return 'INV-' + String(factura.id).padStart(4, '0');
+  return factura.numSerie || 'INV-' + String(factura.id).padStart(3, '0');
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
